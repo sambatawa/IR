@@ -1,0 +1,23 @@
+description: Ultralytics YOLOv8s-seg model trained on C:\laragon\www\sinarmeadow\InspectionVisionModule\VISION\datasetAnotasi\InspectionVisionModule.v2i.yolov8\data.yaml
+author: Ultralytics
+date: "2026-11-25T02:29:50.676046+07:00"
+version: "8.4.218"
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: segment
+head: Segment
+batch: 1
+imgsz:
+- 640
+- 640
+names:
+  0: Kemasan Biru_FAIL
+  1: Kemasan Bocor_FAIL
+  2: Kemasan Robek_FAIL
+  3: Normal_PASS
+  4: Segel Cacat_FAIL
+args:
+  quantize: null
+channels: 3
+end2end: false
