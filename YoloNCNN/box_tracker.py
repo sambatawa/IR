@@ -101,7 +101,7 @@ def _skin_pixel_mask(h, a_s, b_s, cr, cb):
     )
     skin_pale = (
         (cr >= 136) & (cr <= 173) & (cb >= 111) & (cb <= 127)
-        & (a_s >= 3) & (b_s <= 15) & ((b_s - a_s) <= 7) & ((cr_d * 100) >= (cb_d * 72))
+        & (a_s >= 2) & (b_s <= 15) & ((cr_d * 100) >= (cb_d * 72))
     )
     return skin_warm | skin_pale
 
@@ -114,13 +114,14 @@ def _build_cardboard_masks(bgr, hsv, lab):
     cr, cb = ycrcb[:, :, 1], ycrcb[:, :, 2]
 
     not_skin = ~_skin_pixel_mask(h, a_s, b_s, cr, cb)
+    not_skin_body = not_skin | (((b_s - a_s) >= 8) & (v >= 115) & (s >= 42) & (a_s <= 3))
     kraft = (
         (h >= 8) & (h <= 31) & (s >= 18) & (s <= 175) & (v >= 32) & (v <= 232)
         & (a_s >= -3) & (a_s <= 9) & (b_s >= 5) & (b_s <= 30) & ((b_s - a_s) >= 4) & not_skin
     ).astype(np.uint8) * 255
     body = (
         (h >= 8) & (h <= 32) & (s >= 16) & (s <= 180) & (v >= 26) & (v <= 234)
-        & (a_s >= -3) & (a_s <= 9) & (b_s >= 4) & (b_s <= 31) & ((b_s - a_s) >= 3) & not_skin
+        & (a_s >= -3) & (a_s <= 9) & (b_s >= 4) & (b_s <= 31) & ((b_s - a_s) >= 3) & not_skin_body
     ).astype(np.uint8) * 255
     return kraft, body, ycrcb
 
@@ -199,14 +200,14 @@ def expand_box_body(seed_mask, body_closed, work_h, work_w, seed_touches, hsv=No
         gx1, gx2, gy1, gy2 = int(gx.min()), int(gx.max()), int(gy.min()), int(gy.max())
         gh = max(1, gy2 - gy1 + 1)
         ty1 = max(0, gy1 - max(18, int(round(gh * 0.42))))
-        ty2 = min(work_h, gy1 + 14)
+        ty2 = min(work_h, gy1 + max(18, int(round(gh * 0.25))))
         tx1 = max(0, gx1 - 6)
         tx2 = min(work_w, gx2 + 6)
         if (ty2 - ty1) >= 8 and (tx2 - tx1) >= 12:
             v_c, s_c = hsv[ty1:ty2, tx1:tx2, 2], hsv[ty1:ty2, tx1:tx2, 1]
             a_c = lab[ty1:ty2, tx1:tx2, 1].astype(np.int16) - 128
             b_c = lab[ty1:ty2, tx1:tx2, 2].astype(np.int16) - 128
-            flap_raw = ((v_c >= 40) & (v_c <= 118) & (s_c <= 95) & (a_c >= -6) & (a_c <= 10) & (b_c >= -4) & (b_c <= 22)).astype(np.uint8) * 255
+            flap_raw = ((v_c >= 30) & (v_c <= 118) & (s_c <= 95) & (a_c >= -6) & (a_c <= 10) & (b_c >= -4) & (b_c <= 22)).astype(np.uint8) * 255
             flap_raw = cv2.bitwise_and(flap_raw, cv2.bitwise_not(filled[ty1:ty2, tx1:tx2]))
             flap_cl = cv2.morphologyEx(cv2.morphologyEx(flap_raw, cv2.MORPH_OPEN, _K3_ELLIPSE), cv2.MORPH_CLOSE, _K5_ELLIPSE)
             rim = cv2.dilate(filled[ty1:ty2, tx1:tx2], _K9_ELLIPSE) > 0
@@ -215,18 +216,20 @@ def expand_box_body(seed_mask, body_closed, work_h, work_w, seed_touches, hsv=No
             for fid in range(1, n_f):
                 comp = f_arr == fid
                 c_area = int(np.count_nonzero(comp))
-                if c_area < 30 or c_area > int(grown_area * 0.35) or not np.any(comp & rim):
+                if c_area < 30 or c_area > int(grown_area * 0.25) or not np.any(comp & rim):
                     continue
                 fy, fx = np.nonzero(comp)
                 cy1, cy2 = int(fy.min()) + ty1, int(fy.max()) + ty1
                 cx1, cx2 = int(fx.min()) + tx1, int(fx.max()) + tx1
-                if cy1 <= 2 or cx1 <= 2 or cx2 >= work_w - 3 or cy1 >= gy1 or (cy2 - cy1) > int(gh * 0.42):
+                if cy1 <= 3 or cx1 <= 2 or cx2 >= work_w - 3 or cy1 >= gy1 or (cy2 - cy1) > int(gh * 0.45):
                     continue
-                ay1 = max(0, cy1 - 6)
-                if ay1 < cy1:
-                    abv_v = hsv[ay1:cy1, cx1 : cx2 + 1, 2]
-                    if abv_v.size > 0 and float(np.median(abv_v)) < (float(np.median(v_c[comp])) + 20.0):
-                        continue
+                comp_u8 = comp.astype(np.uint8) * 255
+                fcnts, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if not fcnts or (float(c_area) / max(1.0, float(cv2.contourArea(cv2.convexHull(fcnts[0]))))) < 0.65:
+                    continue
+                halo = (cv2.dilate(comp_u8, _K5_ELLIPSE) > 0) & (~comp) & (filled[ty1:ty2, tx1:tx2] == 0)
+                if not np.any(halo) or float(np.median(v_c[halo])) < (float(np.median(v_c[comp])) + 30.0):
+                    continue
                 filled[ty1:ty2, tx1:tx2][comp] = 255
     return filled
 
