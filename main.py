@@ -40,7 +40,6 @@ from YoloNCNN.postprocess import (
 from YoloNCNN.postprocessors import create_hsv_config, postprocess_by_defect_class
 from interface_gui import close_windows, render_inspection_frame, show_preview
 from station_config import (
-    DEFAULT_VISION_STATIONS,
     VISION_STATION_MAP,
     VisionStationSpec,
     crop_station_roi,
@@ -48,20 +47,16 @@ from station_config import (
     get_station_spec,
 )
 
-DEFAULT_MODEL_PATH = os.path.join(
-    BASE_VISION_DIR,
-    "YoloNCNN",
-    "datasetTraining",
-    "segmentation_custom",
-    "weights",
-    "best_ncnn_model",
-)
+DEFAULT_MODEL_PATH = os.path.join(BASE_VISION_DIR, "YoloNCNN", "datasetTraining", "segmentation_custom", "weights", "best_ncnn_model")
+
+
+def _get_model_size(model: Any) -> tuple[int, int]:
+    ms = getattr(model, "model_size", (640, 640))
+    return (int(ms[0]), int(ms[1]))
+
+
 def _make_default_record_path() -> str:
-    return os.path.join(
-        PROJECT_ROOT_DIR,
-        "recordings",
-        f"webcam_capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4",
-    )
+    return os.path.join(PROJECT_ROOT_DIR, "recordings", f"webcam_capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4")
 
 
 def _apply_temporal_filter(detections: list[dict[str, Any]], filter_state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -468,65 +463,61 @@ class TemporalMaskStabilizer:
             sdx, sdy = float(sdx), float(sdy)
             sc_x, sc_y = tr.get("scale", (1.0, 1.0))
             sc_x, sc_y = float(sc_x), float(sc_y)
-            scale_delta = max(abs(sc_x - 1.0), abs(sc_y - 1.0))
             move_mag = float(math.hypot(sdx, sdy))
-            is_zooming = scale_delta >= 0.025
+            is_zooming = max(abs(sc_x - 1.0), abs(sc_y - 1.0)) >= 0.025
             age_step = dt * (0.80 if (move_mag >= 6.0 or is_zooming) else 1.0)
+            is_sharp_defect = lbl in self._SHARP_DEFECT_LABELS
 
-            if prev is not None:
+            if prev is None:
+                if not incoming:
+                    self._states.pop(key, None)
+                    continue
+                cur_soft = self._rasterize(incoming, blur_sigma=0.65 if is_sharp_defect else 0.85)
+                det_px = cur_soft >= (0.32 if is_sharp_defect else 0.35)
+                prob = cur_soft
+                age = np.zeros_like(prob)
+                hits = np.where(det_px, 1.0, 0.0).astype(np.float32)
+                active_bin = np.zeros(prob.shape, dtype=bool)
+                accum_dx, accum_dy = 0.0, 0.0
+                miss_ticks, label_hits = 0, 1.0
+                new_conf = max(float(it.get("confidence", 0.0)) for it in incoming)
+            else:
+                prev_prob: np.ndarray = prev["prob"]
+                prev_age: np.ndarray = prev["age"]
+                prev_hits: np.ndarray = prev["hits"]
+                prev_active: np.ndarray = prev["active_bin"]
                 if is_zooming:
                     pcx, pcy = tr.get("prev_center", ((tr["bbox"][0] + tr["bbox"][2]) * 0.5, (tr["bbox"][1] + tr["bbox"][3]) * 0.5))
-                    piv_x = float(pcx) * self.sx_to_work
-                    piv_y = float(pcy) * self.sy_to_work
+                    piv_x, piv_y = float(pcx) * self.sx_to_work, float(pcy) * self.sy_to_work
                     dx_w = float(prev["accum_dx"]) + (sdx * self.sx_to_work)
                     dy_w = float(prev["accum_dy"]) + (sdy * self.sy_to_work)
-                    prob = self._warp_array_scale_shift(prev["prob"], sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, is_bool=False, border_val=0.0)
-                    age = self._warp_array_scale_shift(prev["age"], sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, is_bool=False, border_val=99.0)
-                    hits = self._warp_array_scale_shift(prev["hits"], sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, is_bool=False, border_val=0.0)
-                    active_bin = self._warp_array_scale_shift(prev["active_bin"], sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, is_bool=True, border_val=0.0)
+                    prob = self._warp_array_scale_shift(prev_prob, sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, False, 0.0)
+                    age = self._warp_array_scale_shift(prev_age, sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, False, 99.0)
+                    hits = self._warp_array_scale_shift(prev_hits, sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, False, 0.0)
+                    active_bin = self._warp_array_scale_shift(prev_active, sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, True, 0.0)
                     accum_dx, accum_dy = 0.0, 0.0
                 else:
                     accum_dx = float(prev["accum_dx"]) + (sdx * self.sx_to_work)
                     accum_dy = float(prev["accum_dy"]) + (sdy * self.sy_to_work)
                     ix, iy = int(round(accum_dx)), int(round(accum_dy))
                     if ix != 0 or iy != 0:
-                        prob = self._shift_array_int(prev["prob"], ix, iy, 0.0)
-                        age = self._shift_array_int(prev["age"], ix, iy, 99.0)
-                        hits = self._shift_array_int(prev["hits"], ix, iy, 0.0)
-                        active_bin = self._shift_array_int(prev["active_bin"], ix, iy, False)
+                        prob = self._shift_array_int(prev_prob, ix, iy, 0.0)
+                        age = self._shift_array_int(prev_age, ix, iy, 99.0)
+                        hits = self._shift_array_int(prev_hits, ix, iy, 0.0)
+                        active_bin = self._shift_array_int(prev_active, ix, iy, False)
                         accum_dx -= float(ix)
                         accum_dy -= float(iy)
                     else:
-                        prob = prev["prob"].copy()
-                        age = prev["age"].copy()
-                        hits = prev["hits"].copy()
-                        active_bin = prev["active_bin"].copy()
+                        prob, age, hits, active_bin = prev_prob.copy(), prev_age.copy(), prev_hits.copy(), prev_active.copy()
                 miss_ticks = int(prev["miss_ticks"])
                 label_hits = float(prev.get("label_hits", 1.0))
-            else:
-                prob = None
-                age = None
-                hits = None
-                active_bin = None
-                accum_dx, accum_dy = 0.0, 0.0
-                miss_ticks = 0
-                label_hits = 0.0
 
-            is_sharp_defect = lbl in self._SHARP_DEFECT_LABELS
-            if incoming:
-                cur_soft = self._rasterize(incoming, blur_sigma=0.65 if is_sharp_defect else 0.85)
-                cur_conf = max(float(it.get("confidence", 0.0)) for it in incoming)
-                det_px = cur_soft >= (0.32 if is_sharp_defect else 0.35)
-                label_hits = min(8.0, label_hits + 1.0)
-                inherit_hits = min(3.0, label_hits)
-                if prob is None:
-                    prob = cur_soft
-                    age = np.zeros_like(prob)
-                    hits = np.where(det_px, inherit_hits, 0.0).astype(np.float32)
-                    active_bin = np.zeros(prob.shape, dtype=bool)
-                    new_conf = cur_conf
-                    accum_dx, accum_dy = 0.0, 0.0
-                else:
+                if incoming:
+                    cur_soft = self._rasterize(incoming, blur_sigma=0.65 if is_sharp_defect else 0.85)
+                    cur_conf = max(float(it.get("confidence", 0.0)) for it in incoming)
+                    det_px = cur_soft >= (0.32 if is_sharp_defect else 0.35)
+                    label_hits = min(8.0, label_hits + 1.0)
+                    inherit_hits = min(3.0, label_hits)
                     prev_nz = prob >= 0.35
                     cur_cnt = int(np.count_nonzero(det_px))
                     mask_shift_w = 0.0
@@ -552,28 +543,28 @@ class TemporalMaskStabilizer:
                     earned_hold = self._earned_hold(hits, is_sharp_defect)
                     in_hold = age <= earned_hold
                     if visual_shift:
-                        missed_prob = prob * 0.16
                         hits = np.where(det_px, hits, hits * 0.55)
-                        prob = np.where(det_px, np.maximum(cur_soft, ema_up), missed_prob)
+                        prob = np.where(det_px, np.maximum(cur_soft, ema_up), prob * 0.16)
                     else:
                         missed_prob = np.where(in_hold, prob * 0.999, prob * fade_factor)
                         hits = np.where((~det_px) & (~in_hold), hits * 0.90, hits)
                         prob = np.where(det_px, np.maximum(prob * 0.96, ema_up), missed_prob)
                     new_conf = (0.75 * float(prev["conf"])) + (0.25 * cur_conf)
-                miss_ticks = 0
-            else:
-                if prob is None or prev is None:
-                    self._states.pop(key, None)
-                    continue
-                miss_ticks += 1
-                age = age + age_step
-                earned_hold = self._earned_hold(hits, is_sharp_defect)
-                in_hold = (not (miss_ticks >= 3 and (move_mag >= 5.0 or is_zooming))) and ((age <= earned_hold) | ((hits >= 2.0) & (miss_ticks <= self.hold_ticks)))
-                prob = np.where(in_hold, prob * 0.999, prob * fade_factor)
-                hits = np.where(in_hold, hits, hits * 0.90)
-                if miss_ticks > self.hold_ticks:
-                    label_hits = max(0.0, label_hits * 0.92)
-                new_conf = float(prev["conf"])
+                    miss_ticks = 0
+                else:
+                    miss_ticks += 1
+                    age = age + age_step
+                    earned_hold = self._earned_hold(hits, is_sharp_defect)
+                    in_hold = (
+                        np.zeros_like(age, dtype=bool)
+                        if (miss_ticks >= 3 and (move_mag >= 5.0 or is_zooming))
+                        else ((age <= earned_hold) | ((hits >= 2.0) & (miss_ticks <= self.hold_ticks)))
+                    )
+                    prob = np.where(in_hold, prob * 0.999, prob * fade_factor)
+                    hits = np.where(in_hold, hits, hits * 0.90)
+                    if miss_ticks > self.hold_ticks:
+                        label_hits = max(0.0, label_hits * 0.92)
+                    new_conf = float(prev["conf"])
 
             owner_clip = self._build_owner_clip(tr, None if (is_zooming or move_mag >= 6.0) else cb_hull_work, lbl)
             prob = prob * owner_clip
@@ -643,18 +634,12 @@ class AsyncInferenceWorker:
             miss_hold_sec=0.32,
             max_boxes=self.station_spec.max_boxes,
         )
-        model_size = tuple(getattr(ncnn_model, "model_size", (640, 640)))
-
-        self._lock = threading.Lock()
-        self._tracker_lock = threading.Lock()
-        self._work_event = threading.Event()
-        self._idle_event = threading.Event()
+        model_size = _get_model_size(ncnn_model)
+        self._lock, self._tracker_lock = threading.Lock(), threading.Lock()
+        self._work_event, self._idle_event, self._stop_event = threading.Event(), threading.Event(), threading.Event()
         self._idle_event.set()
-        self._stop_event = threading.Event()
-        self._pending = None
-        self._busy = False
-        self._infer_count = 0
-        self._mask_stabilizer = TemporalMaskStabilizer(model_size=model_size, work_size=(280, 280), hold_ticks=45, hold_sec=4.5)
+        self._pending, self._busy, self._infer_count = None, False, 0
+        self._mask_stabilizer = TemporalMaskStabilizer(model_size=model_size, work_size=(280, 280))
         self._latest_state: dict[str, Any] = {
             "display_yolo_items": [],
             "visible_tracks": [],
@@ -914,7 +899,7 @@ def _run_camera_streams(
 
     raw_fps = source_caps[0].get(cv2.CAP_PROP_FPS)
     source_fps = float(raw_fps) if (raw_fps is not None and 1.0 < raw_fps <= 120.0) else 30.0
-    model_w, model_h = tuple(getattr(ncnn_model, "model_size", (640, 640)))
+    model_w, model_h = _get_model_size(ncnn_model)
     base_ref = np.zeros((model_h, model_w, 3), dtype=np.uint8)
     iot_bridge = IoTBridgeServer(port=iot_bridge_port).start() if iot_bridge_port > 0 else None
     fail_capture = FailCaptureManager(capture_dir=DEFAULT_CAPTURE_DIR)
@@ -1066,67 +1051,19 @@ def _run_camera_streams(
     print(f"[DONE] {mode_tag} | {processed} frame | {round(source_fps, 2)} fps | out={round(dur_out, 2)}s | wall={wall_s}s | fail_cap={fail_capture.saved_count}")
 
 
-def run_stream_loop(
-    source_cap,
-    ncnn_model,
-    hsv_config,
-    conf_threshold=None,
-    min_consecutive_by_class=None,
-    record_path="",
-    enable_preview=True,
-    fullscreen=True,
-    camera_label="",
-    iot_bridge_port=8765,
-    station: Optional[Union[int, str, VisionStationSpec]] = None,
-    cam_slot: int = 1,
-):
-    _run_camera_streams(
-        source_caps=[source_cap],
-        ncnn_model=ncnn_model,
-        hsv_config=hsv_config,
-        station=station,
-        conf_threshold=conf_threshold,
-        min_consecutive_by_class=min_consecutive_by_class,
-        record_path=record_path,
-        enable_preview=enable_preview,
-        fullscreen=fullscreen,
-        camera_label=camera_label,
-        iot_bridge_port=iot_bridge_port,
-        cam_slot=cam_slot,
-    )
+def run_stream_loop(source_cap, ncnn_model, hsv_config, **kwargs):
+    _run_camera_streams([source_cap], ncnn_model, hsv_config, **kwargs)
 
 
-def run_dual_stream_loop(
-    source_caps: list[Any],
-    ncnn_model,
-    hsv_config,
-    station: Union[int, str, VisionStationSpec],
-    conf_threshold=None,
-    min_consecutive_by_class=None,
-    record_path="",
-    enable_preview=True,
-    fullscreen=True,
-    iot_bridge_port=8765,
-):
-    _run_camera_streams(
-        source_caps=source_caps,
-        ncnn_model=ncnn_model,
-        hsv_config=hsv_config,
-        station=station,
-        conf_threshold=conf_threshold,
-        min_consecutive_by_class=min_consecutive_by_class,
-        record_path=record_path,
-        enable_preview=enable_preview,
-        fullscreen=fullscreen,
-        iot_bridge_port=iot_bridge_port,
-    )
+def run_dual_stream_loop(source_caps: list[Any], ncnn_model, hsv_config, station: Union[int, str, VisionStationSpec], **kwargs):
+    _run_camera_streams(source_caps, ncnn_model, hsv_config, station=station, **kwargs)
 
 
 def create_vision_context(model_path: Optional[str] = None, use_vulkan: bool = True) -> dict[str, Any]:
     target = model_path if model_path else DEFAULT_MODEL_PATH
     model = load_ncnn_model(target, use_vulkan=use_vulkan)
     hsv_cfg = create_hsv_config(min_area=350)
-    mw, mh = tuple(getattr(model, "model_size", (640, 640)))
+    mw, mh = _get_model_size(model)
     predict_ncnn(model, np.zeros((mh, mw, 3), dtype=np.uint8), conf_threshold=0.95, include_polygons=False)
     return {"model_path": target, "ncnn_model": model, "hsv_config": hsv_cfg}
 

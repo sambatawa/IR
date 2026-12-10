@@ -6,6 +6,7 @@ node_modules/
 .db
 .jpg
 .jpeg
+.png
 .pt
 .ncnn
 .param
@@ -13,4 +14,5 @@ node_modules/
 .txt
 .vscode/
 .mp4
-.pyc
+.cpython-312.pyc
+.yaml
