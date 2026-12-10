@@ -101,7 +101,7 @@ def _skin_pixel_mask(h, a_s, b_s, cr, cb):
     )
     skin_pale = (
         (cr >= 136) & (cr <= 173) & (cb >= 111) & (cb <= 127)
-        & (a_s >= 2) & (b_s <= 15) & ((cr_d * 100) >= (cb_d * 72))
+        & (a_s >= 3) & (b_s <= 15) & ((b_s - a_s) <= 7) & ((cr_d * 100) >= (cb_d * 72))
     )
     return skin_warm | skin_pale
 
@@ -125,7 +125,7 @@ def _build_cardboard_masks(bgr, hsv, lab):
     return kraft, body, ycrcb
 
 
-def expand_box_body(seed_mask, body_closed, work_h, work_w, seed_touches):
+def expand_box_body(seed_mask, body_closed, work_h, work_w, seed_touches, hsv=None, lab=None):
     sy_s, sx_s = np.nonzero(seed_mask)
     if sx_s.size == 0:
         return seed_mask
@@ -192,7 +192,43 @@ def expand_box_body(seed_mask, body_closed, work_h, work_w, seed_touches):
         return seed_mask
 
     grown_touches = int(int(gx.min()) <= 2) + int(int(gy.min()) <= 2) + int(int(gx.max()) >= work_w - 3) + int(int(gy.max()) >= work_h - 3)
-    return seed_mask if (seed_touches < 3 and grown_touches >= 3) else filled
+    if seed_touches < 3 and grown_touches >= 3:
+        return seed_mask
+
+    if hsv is not None and lab is not None:
+        gx1, gx2, gy1, gy2 = int(gx.min()), int(gx.max()), int(gy.min()), int(gy.max())
+        gh = max(1, gy2 - gy1 + 1)
+        ty1 = max(0, gy1 - max(18, int(round(gh * 0.42))))
+        ty2 = min(work_h, gy1 + 14)
+        tx1 = max(0, gx1 - 6)
+        tx2 = min(work_w, gx2 + 6)
+        if (ty2 - ty1) >= 8 and (tx2 - tx1) >= 12:
+            v_c, s_c = hsv[ty1:ty2, tx1:tx2, 2], hsv[ty1:ty2, tx1:tx2, 1]
+            a_c = lab[ty1:ty2, tx1:tx2, 1].astype(np.int16) - 128
+            b_c = lab[ty1:ty2, tx1:tx2, 2].astype(np.int16) - 128
+            flap_raw = ((v_c >= 40) & (v_c <= 118) & (s_c <= 95) & (a_c >= -6) & (a_c <= 10) & (b_c >= -4) & (b_c <= 22)).astype(np.uint8) * 255
+            flap_raw = cv2.bitwise_and(flap_raw, cv2.bitwise_not(filled[ty1:ty2, tx1:tx2]))
+            flap_cl = cv2.morphologyEx(cv2.morphologyEx(flap_raw, cv2.MORPH_OPEN, _K3_ELLIPSE), cv2.MORPH_CLOSE, _K5_ELLIPSE)
+            rim = cv2.dilate(filled[ty1:ty2, tx1:tx2], _K9_ELLIPSE) > 0
+            n_f, f_lbl = cv2.connectedComponents(flap_cl, connectivity=8)
+            f_arr = np.asarray(f_lbl, dtype=np.int32)
+            for fid in range(1, n_f):
+                comp = f_arr == fid
+                c_area = int(np.count_nonzero(comp))
+                if c_area < 30 or c_area > int(grown_area * 0.35) or not np.any(comp & rim):
+                    continue
+                fy, fx = np.nonzero(comp)
+                cy1, cy2 = int(fy.min()) + ty1, int(fy.max()) + ty1
+                cx1, cx2 = int(fx.min()) + tx1, int(fx.max()) + tx1
+                if cy1 <= 2 or cx1 <= 2 or cx2 >= work_w - 3 or cy1 >= gy1 or (cy2 - cy1) > int(gh * 0.42):
+                    continue
+                ay1 = max(0, cy1 - 6)
+                if ay1 < cy1:
+                    abv_v = hsv[ay1:cy1, cx1 : cx2 + 1, 2]
+                    if abv_v.size > 0 and float(np.median(abv_v)) < (float(np.median(v_c[comp])) + 20.0):
+                        continue
+                filled[ty1:ty2, tx1:tx2][comp] = 255
+    return filled
 
 
 def _check_box_color(hsv_roi, lab_roi, ycrcb_roi, cnt_roi, kraft_roi, strict=True):
@@ -397,7 +433,7 @@ def detect_box_masks(frame_640, yolo_items=None, min_area=15000, max_boxes=MAX_C
         if body_closed is None:
             b_open = cv2.morphologyEx(body_raw, cv2.MORPH_OPEN, _K3_ELLIPSE)
             body_closed = cv2.morphologyEx(b_open, cv2.MORPH_CLOSE, _K11X13_RECT)
-        full_body = expand_box_body(cnt_mask, body_closed, work_h, work_w, touches)
+        full_body = expand_box_body(cnt_mask, body_closed, work_h, work_w, touches, hsv=hsv, lab=lab)
         small_mask = cv2.bitwise_or(small_mask, full_body)
         has_kept = True
 
