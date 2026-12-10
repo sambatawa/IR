@@ -1,0 +1,10 @@
+train: C:/laragon/www/sinarmeadow/InspectionVisionModule/VISION/YoloNCNN/datasetAugV2/images
+val: C:/laragon/www/sinarmeadow/InspectionVisionModule/VISION/YoloNCNN/datasetAnotasi/InspectionVisionModule.v6i.yolov8/valid/images
+test: C:/laragon/www/sinarmeadow/InspectionVisionModule/VISION/YoloNCNN/datasetAnotasi/InspectionVisionModule.v6i.yolov8/test/images
+nc: 5
+names:
+- Kemasan Biru_FAIL
+- Kemasan Bocor_FAIL
+- Kemasan Robek_FAIL
+- Normal_PASS
+- Segel Cacat_FAIL

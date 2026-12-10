@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+node_modules/
+.sqlite
+.sqlite3
+.db
+.jpg
+.jpeg
+.pt
+.ncnn
+.param
+.bin
+.txt
+.vscode/
+.mp4
+.pyc

@@ -1,0 +1,13 @@
+train: C:/laragon/www/sinarmeadow/InspectionVisionModule/VISION/YoloNCNN/datasetAugV2/images
+val: ../valid/images
+test: ../test/images
+
+nc: 5
+names: ['Kemasan Biru_FAIL', 'Kemasan Bocor_FAIL', 'Kemasan Robek_FAIL', 'Normal_PASS', 'Segel Cacat_FAIL']
+
+roboflow:
+  workspace: haha-bgzom
+  project: inspectionvisionmodule
+  version: 6
+  license: CC BY 4.0
+  url: https://universe.roboflow.com/haha-bgzom/inspectionvisionmodule/dataset/6
