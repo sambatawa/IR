@@ -13,12 +13,14 @@ from YoloNCNN.postprocess import (
 )
 
 LABEL = "Kemasan Biru_FAIL"
+SEAL_ZONE_MAX_Y_RATIO = 0.58
+YOLO_SEAL_MAX_Y_RATIO = 0.62
 
 _K_OPEN_5 = get_ellipse_kernel(5)
 _K_CLOSE_7 = get_ellipse_kernel(7)
 
 
-def create_hsv_config(min_area=450, lower_blue=(95, 70, 60), upper_blue=(110, 125, 210)):
+def create_hsv_config(min_area=450, lower_blue=(95, 130, 80), upper_blue=(112, 255, 255)):
     return {
         "lower_blue": np.array(lower_blue, dtype=np.uint8),
         "upper_blue": np.array(upper_blue, dtype=np.uint8),
@@ -26,6 +28,19 @@ def create_hsv_config(min_area=450, lower_blue=(95, 70, 60), upper_blue=(110, 12
         "kernel_open": _K_OPEN_5,
         "kernel_close": _K_CLOSE_7,
     }
+
+
+def _in_seal_zone(bbox: list[int], cardboard_boxes: list[list[int]], max_y_ratio: float = SEAL_ZONE_MAX_Y_RATIO) -> bool:
+    if not cardboard_boxes:
+        return True
+    dx1, dy1, dx2, dy2 = bbox
+    dcx, dcy = 0.5 * (dx1 + dx2), 0.5 * (dy1 + dy2)
+    owner = max(cardboard_boxes, key=lambda b: overlap_over_small(bbox, b))
+    if overlap_over_small(bbox, owner) <= 0.0:
+        owner = min(cardboard_boxes, key=lambda b: abs(0.5 * (b[0] + b[2]) - dcx) + abs(0.5 * (b[1] + b[3]) - dcy))
+    _, by1, _, by2 = owner
+    bh = max(1.0, float(by2 - by1))
+    return ((dcy - float(by1)) / bh) <= float(max_y_ratio)
 
 
 def _compute_blue_score(hsv, mask, contour, config):
@@ -105,14 +120,17 @@ def detect_blue_hsv(
         if roi_margin_px > 0:
             cb_sub = cv2.dilate(cb_sub, get_ellipse_kernel((int(roi_margin_px) * 2) + 1))
 
-        reach_sub = cb_sub.copy()
+        reach_sub = np.zeros_like(cb_sub)
         for bx1, by1, bx2, by2 in (roi_boxes or []):
+            bh = max(1, int(round(by2)) - int(round(by1)))
             lx1 = max(0, int(round(bx1)) - 14 - rx1)
             ly1 = max(0, int(round(by1)) - 110 - ry1)
             lx2 = min(rx2 - rx1, int(round(bx2)) + 14 - rx1)
-            ly2 = min(ry2 - ry1, int(round(by2)) + 10 - ry1)
+            ly2 = min(ry2 - ry1, int(round(by1)) + int(round(bh * SEAL_ZONE_MAX_Y_RATIO)) - ry1)
             if lx2 > lx1 and ly2 > ly1:
                 reach_sub[ly1:ly2, lx1:lx2] = 255
+        if not roi_boxes:
+            reach_sub = cb_sub.copy()
         cand_blue = cv2.bitwise_and(raw_blue_sub, reach_sub)
         n_cc, cc_lbl = cv2.connectedComponents(cand_blue, connectivity=8)
         cc_arr = np.asarray(cc_lbl, dtype=np.int32)
@@ -138,6 +156,8 @@ def detect_blue_hsv(
             continue
         x, y, w, h = cv2.boundingRect(cnt)
         bbox = [int(x + rx1), int(y + ry1), int(x + w + rx1), int(y + h + ry1)]
+        if roi_boxes and not _in_seal_zone(bbox, roi_boxes, max_y_ratio=SEAL_ZONE_MAX_Y_RATIO):
+            continue
         if any(overlap_over_small(bbox, eb) >= overlap_dedup_threshold or overlap_over_small(eb, bbox) >= overlap_dedup_threshold for eb in excluded):
             continue
         conf = _compute_blue_score(hsv_sub, mask_sub, cnt, config)
@@ -182,6 +202,8 @@ def postprocess_kemasan_biru(
         if (raw_yolo_items and np.any(clip_mask))
         else []
     )
+    if yolo_refined and cardboard_boxes:
+        yolo_refined = [it for it in yolo_refined if _in_seal_zone(it["bbox"], cardboard_boxes, max_y_ratio=YOLO_SEAL_MAX_Y_RATIO)]
 
     hsv_items: list[dict[str, Any]] = []
     if enable_hsv and hsv_config is not None and cardboard_boxes:
