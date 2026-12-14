@@ -280,11 +280,8 @@ def _format_camera_label(camera_label: str, pass_label: str = "") -> str:
     m = re.search(r"(?:STATION|STASIUN|ST)[\s_-]*([1-4])", up)
     if m:
         st = int(m.group(1))
-        if st in (1, 2):
-            core = f"CAM STASIUN {st}"
-        else:
-            cam_n = 2 if (any(k in up for k in ("RIGHT", "KANAN", "BOT_R", "CAM2", "CAM02", "B")) or up.endswith("_R")) else 1
-            core = f"CAM {cam_n} STASIUN {st}"
+        cam_n = 2 if (any(k in up for k in ("RIGHT", "KANAN", "BOT_R", "CAM2", "CAM02", "B")) or up.endswith("_R")) else 1
+        core = f"CAM {cam_n} STASIUN {st}"
         head = f"{prefix} - {core}"
     else:
         head = f"{base} - {prefix}"
@@ -343,21 +340,54 @@ def _draw_hud_box(
     return (x1, y1, x2, y2)
 
 
+_LOCKED_TRACK_DEFECT_CONFS: dict[int, dict[str, float]] = {}
+
+
 def build_diagnosis(banner_status, yolo_items, visible_tracks):
     valid = [it for it in (yolo_items or []) if _short_label(it.get("label"))]
     fails = [it for it in valid if it.get("label") != "Normal_PASS"]
     tracks = list(visible_tracks or [])
-    active_defects = list(dict.fromkeys(d for tr in tracks for d in sorted(tr.get("defects", []))))
 
-    track_has_fail = any(tr.get("status") in ("FAIL", "REJECT") or tr.get("defect_locked") for tr in tracks)
-    if banner_status == "FAIL" or track_has_fail or ((not tracks) and fails):
-        best: dict[str, float] = {}
-        for it in fails:
-            lbl, conf = str(it.get("label") or "").strip(), float(it.get("confidence", 0.0))
-            if lbl and conf > best.get(lbl, -1.0):
-                best[lbl] = conf
-        parts = [f"{l} ({c:.0%})" for l, c in sorted(best.items(), key=lambda p: -p[1])] + [d for d in active_defects if d not in best]
-        return ("DIAGNOSIS: " + ", ".join(parts[:3])) if parts else "DIAGNOSIS: Cacat Terdeteksi", FAIL_COLOR
+    active_keys = {int(tr.get("track_key", 0)) for tr in tracks if int(tr.get("track_key", 0)) > 0}
+    for old_k in list(_LOCKED_TRACK_DEFECT_CONFS.keys()):
+        if old_k not in active_keys:
+            _LOCKED_TRACK_DEFECT_CONFS.pop(old_k, None)
+
+    best: dict[str, float] = {}
+    for it in fails:
+        lbl = str(it.get("label") or "").strip()
+        conf = float(it.get("confidence", 0.0))
+        if lbl and conf > 0.0 and conf > best.get(lbl, -1.0):
+            best[lbl] = conf
+
+    track_has_fail = False
+    for tr in tracks:
+        tkey = int(tr.get("track_key", 0))
+        is_fail = tr.get("status") in ("FAIL", "REJECT") or bool(tr.get("defect_locked"))
+        if is_fail:
+            track_has_fail = True
+            if tkey > 0 and best:
+                saved = _LOCKED_TRACK_DEFECT_CONFS.setdefault(tkey, {})
+                for lbl, conf in best.items():
+                    if conf > saved.get(lbl, -1.0):
+                        saved[lbl] = conf
+        elif tkey > 0:
+            _LOCKED_TRACK_DEFECT_CONFS.pop(tkey, None)
+
+    if not best and track_has_fail:
+        for tr in tracks:
+            tkey = int(tr.get("track_key", 0))
+            for lbl, conf in _LOCKED_TRACK_DEFECT_CONFS.get(tkey, {}).items():
+                if conf > best.get(lbl, -1.0):
+                    best[lbl] = conf
+
+    if best:
+        parts = [f"{lbl} ({conf:.0%})" for lbl, conf in sorted(best.items(), key=lambda item: -item[1])]
+        return "DIAGNOSIS: " + ", ".join(parts[:3]), FAIL_COLOR
+
+    if track_has_fail:
+        return "", None
+
     if banner_status == "PASS" or tracks or any(it.get("label") == "Normal_PASS" for it in valid):
         return "DIAGNOSIS: Kemasan Normal (PASS)", PASS_COLOR
     return "", None

@@ -7,6 +7,9 @@ from YoloNCNN.box_tracker import MAX_CAMERA_BOXES
 from YoloNCNN.postprocess import to_int
 
 PASS_LABEL = "Normal_PASS"
+PRIMARY_CAM1_INDEX = 0 
+PRIMARY_CAM2_INDEX = 1 
+FALLBACK_CAMERA_INDICES: tuple[int, int] = (PRIMARY_CAM1_INDEX, PRIMARY_CAM2_INDEX)
 
 @dataclass(frozen=True)
 class VisionCameraSpec:
@@ -46,7 +49,7 @@ DEFAULT_VISION_STATIONS: tuple[VisionStationSpec, ...] = (
         display_name="Stasiun 1 - Kemasan Biru",
         short_tag="BIRU",
         cameras=(
-            VisionCameraSpec("CAM1_S1", 0, "top_blue", "CAM1_STATION1 - BIRU"),
+            VisionCameraSpec("CAM1_S1", PRIMARY_CAM1_INDEX, "top_blue", "CAM1_STATION1 - BIRU"),
         ),
         target_defects=("Kemasan Biru_FAIL",),
         allowed_labels=("Kemasan Biru_FAIL", PASS_LABEL),
@@ -59,7 +62,7 @@ DEFAULT_VISION_STATIONS: tuple[VisionStationSpec, ...] = (
         display_name="Stasiun 2 - Segel Cacat",
         short_tag="SEGEL",
         cameras=(
-            VisionCameraSpec("CAM1_S2", 1, "top_seal", "CAM1_STATION2 - SEGEL"),
+            VisionCameraSpec("CAM2_S2", PRIMARY_CAM2_INDEX, "top_seal", "CAM2_STATION2 - SEGEL"),
         ),
         target_defects=("Segel Cacat_FAIL",),
         allowed_labels=("Segel Cacat_FAIL", PASS_LABEL),
