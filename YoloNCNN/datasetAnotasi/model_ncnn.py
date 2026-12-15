@@ -8,8 +8,8 @@ def test_inference():
     out = []
 
     with ncnn.Net() as net:
-        net.load_param("C:/laragon/www/sinarmeadow/InspectionVisionModule/VISION/datasetTraining/segmentation_custom_v2/weights/best_ncnn_model/model.ncnn.param")
-        net.load_model("C:/laragon/www/sinarmeadow/InspectionVisionModule/VISION/datasetTraining/segmentation_custom_v2/weights/best_ncnn_model/model.ncnn.bin")
+        net.load_param("C:/laragon/www/sinarmeadow/InspectionVisionModule/VISION/YoloNCNN/datasetTraining/segmentation_custom/weights/best_ncnn_model/model.ncnn.param")
+        net.load_model("C:/laragon/www/sinarmeadow/InspectionVisionModule/VISION/YoloNCNN/datasetTraining/segmentation_custom/weights/best_ncnn_model/model.ncnn.bin")
 
         with net.create_extractor() as ex:
             ex.input("in0", ncnn.Mat(in0.squeeze(0).numpy()).clone())

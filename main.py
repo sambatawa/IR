@@ -1,7 +1,5 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import argparse
 from datetime import datetime
-import json
 import math
 import os
 import queue
@@ -19,6 +17,7 @@ if BASE_VISION_DIR not in sys.path:
     sys.path.insert(0, BASE_VISION_DIR)
 
 from YoloNCNN.box_tracker import (
+    BoxMotionFollower,
     assign_owner_track,
     build_cardboard_hull,
     commit_visible_track_status,
@@ -28,24 +27,26 @@ from YoloNCNN.box_tracker import (
     update_box_tracker,
 )
 from YoloNCNN.capture import DEFAULT_CAPTURE_DIR, FailCaptureManager
-from YoloNCNN.motion_tracker import MaskMotionTracker
 from YoloNCNN.ncnn_infer import load_ncnn_model, predict_ncnn
 from YoloNCNN.postprocess import (
     DEFAULT_CLASS_CONF_THRESHOLDS,
-    contours_to_polygons,
-    get_ellipse_kernel,
-    make_polygon_detection,
+    get_detection_polygons,
+    resolve_class_thresholds,
     suppress_normal_fail,
 )
 from YoloNCNN.postprocessors import create_hsv_config, postprocess_by_defect_class
 from interface_gui import close_windows, render_inspection_frame, show_preview
 from station_config import (
+    FALLBACK_CAMERA_INDICES,
+    PRIMARY_CAM1_INDEX,
+    PRIMARY_CAM2_INDEX,
     VISION_STATION_MAP,
     VisionStationSpec,
     crop_station_roi,
     format_station_summary,
     get_station_spec,
 )
+from website_syncdata import DEFAULT_API_URL, LiveCartonSyncTracker, WebsiteSyncClient
 
 DEFAULT_MODEL_PATH = os.path.join(BASE_VISION_DIR, "YoloNCNN", "datasetTraining", "segmentation_custom", "weights", "best_ncnn_model")
 
@@ -59,28 +60,6 @@ def _make_default_record_path() -> str:
     return os.path.join(PROJECT_ROOT_DIR, "recordings", f"webcam_capture_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4")
 
 
-def _apply_temporal_filter(detections: list[dict[str, Any]], filter_state: dict[str, Any]) -> list[dict[str, Any]]:
-    min_map, streaks = filter_state["min_consecutive"], filter_state["streaks"]
-    present = {d["label"] for d in detections}
-    for lbl in min_map:
-        streaks[lbl] = streaks.get(lbl, 0) + 1 if lbl in present else 0
-    return [d for d in detections if min_map.get(d["label"], 1) <= 1 or streaks.get(d["label"], 0) >= min_map.get(d["label"], 1)]
-
-
-def _apply_visual_temporal_filter(
-    visual_items: list[dict[str, Any]],
-    filter_state: dict[str, Any],
-    min_oil_visual_frames: int = 2,
-) -> list[dict[str, Any]]:
-    streaks = filter_state["streaks"]
-    has_oil_visual = any(d.get("source") == "oil_visual" for d in visual_items)
-    key = "_oil_visual"
-    streaks[key] = streaks.get(key, 0) + 1 if has_oil_visual else 0
-    if streaks[key] >= max(1, int(min_oil_visual_frames)):
-        return visual_items
-    return [d for d in visual_items if d.get("source") != "oil_visual"]
-
-
 def run_frame_detectors(
     frame_bgr: np.ndarray,
     ncnn_model: Any,
@@ -88,7 +67,6 @@ def run_frame_detectors(
     conf_threshold: Optional[float] = None,
     enable_hsv: Optional[bool] = None,
     prev_boxes: Optional[list[list[int]]] = None,
-    temporal_filter: Optional[dict[str, Any]] = None,
     station: Optional[Union[int, str, VisionStationSpec]] = None,
     enable_seal_gap: Optional[bool] = None,
     enable_leak_filter: Optional[bool] = None,
@@ -100,15 +78,31 @@ def run_frame_detectors(
     use_seal_gap = spec.enable_seal_gap if enable_seal_gap is None else bool(enable_seal_gap)
     use_leak_filter = spec.enable_leak_filter if enable_leak_filter is None else bool(enable_leak_filter)
     active_labels = tuple(allowed_labels) if allowed_labels is not None else spec.allowed_labels
+    active_set = {str(lbl) for lbl in active_labels}
+    need_aux_blue = ("Segel Cacat_FAIL" in active_set) and ("Kemasan Biru_FAIL" not in active_set)
+    query_labels = tuple([*active_labels, "Kemasan Biru_FAIL"]) if need_aux_blue else active_labels
+    thresholds = resolve_class_thresholds(conf_threshold=conf_threshold, allowed_labels=active_labels)
+    query_thresholds = None
+    if need_aux_blue:
+        query_thresholds = dict(thresholds)
+        query_thresholds["Kemasan Biru_FAIL"] = min(0.42, float(conf_threshold) if conf_threshold is not None else 0.42)
 
-    raw_yolo, base_640 = predict_ncnn(
+    raw_pred, base_640 = predict_ncnn(
         ncnn_model,
         frame_bgr,
-        conf_threshold=conf_threshold,
+        conf_threshold=None if query_thresholds is not None else conf_threshold,
         include_polygons=True,
-        allowed_labels=active_labels,
+        suppress_normal_on_fail=not need_aux_blue,
+        class_thresholds=query_thresholds,
+        allowed_labels=query_labels,
         continuation_boxes_by_label=continuation_boxes_by_label,
     )
+    if need_aux_blue:
+        aux_blue_yolo = [d for d in raw_pred if d.get("label") == "Kemasan Biru_FAIL"]
+        raw_yolo = suppress_normal_fail([d for d in raw_pred if d.get("label") in active_set])
+    else:
+        aux_blue_yolo = []
+        raw_yolo = raw_pred
     cardboard_boxes, cardboard_mask = detect_box_masks(
         base_640,
         yolo_items=raw_yolo,
@@ -127,10 +121,7 @@ def run_frame_detectors(
         if np.any(fallback_mask):
             clip_mask = fallback_mask
 
-    def _cls_thr(name: str) -> float:
-        return float(conf_threshold) if conf_threshold is not None else float(DEFAULT_CLASS_CONF_THRESHOLDS.get(name, 0.40))
-
-    refined_yolo, extra_visual_items = postprocess_by_defect_class(
+    yolo_items, extra_visual_items = postprocess_by_defect_class(
         base_640=base_640,
         raw_yolo=raw_yolo,
         cardboard_boxes=cardboard_boxes,
@@ -138,21 +129,19 @@ def run_frame_detectors(
         cardboard_hull=cardboard_hull,
         clip_mask=clip_mask,
         active_labels=active_labels,
-        threshold_fn=_cls_thr,
+        threshold_fn=lambda name: thresholds.get(name, 0.40),
         hsv_config=hsv_config,
         enable_hsv=use_hsv,
         enable_seal_gap=use_seal_gap,
         enable_leak_filter=use_leak_filter,
+        aux_blue_yolo=aux_blue_yolo,
     )
-    yolo_items = _apply_temporal_filter(refined_yolo, temporal_filter) if temporal_filter is not None else refined_yolo
-    extra_visual_items = _apply_visual_temporal_filter(extra_visual_items, temporal_filter) if temporal_filter is not None else extra_visual_items
     return {
         "station_id": spec.station_id,
         "station_code": spec.code,
         "base_640": base_640,
         "cardboard_boxes": cardboard_boxes,
         "cardboard_mask": cardboard_mask,
-        "cardboard_hull": cardboard_hull,
         "yolo_items": yolo_items,
         "extra_visual_items": extra_visual_items,
     }
@@ -263,161 +252,80 @@ class AsyncVideoWriter:
 
 
 class TemporalMaskStabilizer:
+    """Single-layer lightweight temporal hysteresis per (owner_track, label).
 
-    _SHARP_DEFECT_LABELS = ("Kemasan Robek_FAIL", "Segel Cacat_FAIL")
+    Uses the latest segmentation polygons directly (no pixel-grid EMA, blur, or optical flow)
+    to avoid mask drag on distance/angle changes, while bridging short 1-3 tick flickers.
+    """
 
     def __init__(
         self,
         model_size: tuple[int, int] = (640, 640),
-        work_size: tuple[int, int] = (320, 320),
-        hold_ticks: int = 12,
-        hold_sec: float = 1.1,
+        hold_ticks: int = 3,
+        hold_sec: float = 0.30,
+        min_consecutive_by_class: Optional[dict[str, int]] = None,
     ):
         self.model_w, self.model_h = int(model_size[0]), int(model_size[1])
-        self.work_w, self.work_h = int(work_size[0]), int(work_size[1])
-        self.sx_to_work, self.sy_to_work = self.work_w / float(self.model_w), self.work_h / float(self.model_h)
-        self.sx_to_model, self.sy_to_model = self.model_w / float(self.work_w), self.model_h / float(self.work_h)
-        self.hold_ticks = max(4, int(hold_ticks))
-        self.hold_sec = max(0.5, float(hold_sec))
-        self._min_contour_area = max(4.5, 10.0 * float(self.work_w * self.work_h) / float(320 * 320))
-        self._k3 = get_ellipse_kernel(3)
-        self._k5 = get_ellipse_kernel(5)
-        self._k_cb = get_ellipse_kernel(9)
+        self.hold_ticks = max(0, int(hold_ticks))
+        self.hold_sec = max(0.0, float(hold_sec))
+        self._min_consecutive: dict[str, int] = {
+            str(k): max(1, int(v)) for k, v in (min_consecutive_by_class or {}).items()
+        }
         self._states: dict[tuple[int, str], dict[str, Any]] = {}
-        self._last_update_t: Optional[float] = None
+
+    def reset(self, min_consecutive_by_class: Optional[dict[str, int]] = None) -> None:
+        self._states.clear()
+        if min_consecutive_by_class is not None:
+            self._min_consecutive = {
+                str(k): max(1, int(v)) for k, v in min_consecutive_by_class.items()
+            }
 
     def get_active_boxes(self) -> dict[str, list[list[int]]]:
         out: dict[str, list[list[int]]] = {}
         for (_oid, lbl), st in self._states.items():
+            if not st.get("confirmed"):
+                continue
             boxes = st.get("last_boxes")
             if boxes:
                 out.setdefault(lbl, []).extend(list(b) for b in boxes)
         return out
 
-    @staticmethod
-    def _warp_array_scale_shift(
-        arr: np.ndarray,
-        sc_x: float,
-        sc_y: float,
-        piv_x: float,
-        piv_y: float,
-        dx_w: float,
-        dy_w: float,
-        is_bool: bool = False,
-        border_val: float = 0.0,
-    ) -> np.ndarray:
-        h, w = arr.shape[:2]
-        tx = piv_x + dx_w - (sc_x * piv_x)
-        ty = piv_y + dy_w - (sc_y * piv_y)
-        mat = np.array([[sc_x, 0.0, tx], [0.0, sc_y, ty]], dtype=np.float32)
-        src = arr.astype(np.uint8) if is_bool else arr.astype(np.float32)
-        interp = cv2.INTER_NEAREST if is_bool else cv2.INTER_LINEAR
-        warped = cv2.warpAffine(
-            src,
-            mat,
-            (w, h),
-            flags=interp,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=border_val,
-        )
-        return (warped > 0) if is_bool else warped
-
-    @staticmethod
-    def _shift_array_int(arr: np.ndarray, dx_i: int, dy_i: int, fill_val: Any = 0.0) -> np.ndarray:
-        if dx_i == 0 and dy_i == 0:
-            return arr
-        h, w = arr.shape[:2]
-        out = np.full_like(arr, fill_val)
-        if abs(dx_i) >= w or abs(dy_i) >= h:
-            return out
-        src_x1, src_x2 = (0, w - dx_i) if dx_i >= 0 else (-dx_i, w)
-        dst_x1, dst_x2 = (dx_i, w) if dx_i >= 0 else (0, w + dx_i)
-        src_y1, src_y2 = (0, h - dy_i) if dy_i >= 0 else (-dy_i, h)
-        dst_y1, dst_y2 = (dy_i, h) if dy_i >= 0 else (0, h + dy_i)
-        out[dst_y1:dst_y2, dst_x1:dst_x2] = arr[src_y1:src_y2, src_x1:src_x2]
-        return out
-
-    def _earned_hold(self, hits: np.ndarray, is_sharp: bool) -> np.ndarray:
-        if is_sharp:
-            return np.where(hits >= 2.0, self.hold_sec, np.where(hits >= 1.5, self.hold_sec * 0.65, min(0.60, self.hold_sec * 0.20)))
-        return np.where(hits >= 2.5, self.hold_sec, np.where(hits >= 1.5, self.hold_sec * 0.55, min(0.45, self.hold_sec * 0.22)))
-
-    def _store_state(
+    def _clone_and_shift_item(
         self,
-        key: tuple[int, str],
-        prob: np.ndarray,
-        age: np.ndarray,
-        hits: np.ndarray,
-        active_bin: np.ndarray,
-        accum_dx: float,
-        accum_dy: float,
-        conf: float,
-        miss_ticks: int,
-        label_hits: float,
-        last_boxes: list[list[int]],
-    ) -> None:
-        self._states[key] = {
-            "prob": prob,
-            "age": age,
-            "hits": hits,
-            "active_bin": active_bin,
-            "accum_dx": accum_dx,
-            "accum_dy": accum_dy,
-            "conf": conf,
-            "miss_ticks": miss_ticks,
-            "label_hits": label_hits,
-            "last_boxes": last_boxes,
-        }
-
-    def _build_owner_clip(self, tr: dict[str, Any], cb_hull_work: Optional[np.ndarray], lbl: str) -> np.ndarray:
-        bx1, by1, bx2, by2 = [int(v) for v in tr["bbox"]]
-        pad_up = 24 if lbl == "Kemasan Biru_FAIL" else 6
-        wx1 = max(0, int(round(bx1 * self.sx_to_work)) - 4)
-        wy1 = max(0, int(round(by1 * self.sy_to_work)) - pad_up)
-        wx2 = min(self.work_w, int(round(bx2 * self.sx_to_work)) + 4)
-        wy2 = min(self.work_h, int(round(by2 * self.sy_to_work)) + 4)
-        box_clip = np.zeros((self.work_h, self.work_w), dtype=np.float32)
-        if wx2 > wx1 and wy2 > wy1:
-            box_clip[wy1:wy2, wx1:wx2] = 1.0
-        if cb_hull_work is not None and lbl != "Kemasan Biru_FAIL":
-            box_area = max(1, (wx2 - wx1) * (wy2 - wy1))
-            hull_in_box = int(np.count_nonzero((cb_hull_work > 0.5) & (box_clip > 0.5)))
-            if (float(hull_in_box) / float(box_area)) >= 0.55:
-                return box_clip * cb_hull_work
-        return box_clip
-
-    def _rasterize(self, items: list[dict[str, Any]], blur_sigma: float = 0.85) -> np.ndarray:
-        canvas = np.zeros((self.work_h, self.work_w), dtype=np.uint8)
-        for it in items:
-            polys = it.get("polygons") or ([it["polygon"]] if it.get("polygon") else [])
-            pts_list = [
-                np.array(
-                    [[max(0, min(self.work_w - 1, int(round(p[0] * self.sx_to_work)))), max(0, min(self.work_h - 1, int(round(p[1] * self.sy_to_work))))] for p in poly],
-                    dtype=np.int32,
-                )
-                for poly in polys
-                if poly and len(poly) >= 3
+        it: dict[str, Any],
+        dx: float = 0.0,
+        dy: float = 0.0,
+        conf: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        out = dict(it)
+        if conf is not None:
+            out["confidence"] = float(conf)
+        ix, iy = int(round(dx)), int(round(dy))
+        x1, y1, x2, y2 = [int(v) for v in it["bbox"]]
+        nx1 = max(0, min(self.model_w - 1, x1 + ix))
+        ny1 = max(0, min(self.model_h - 1, y1 + iy))
+        nx2 = max(0, min(self.model_w, x2 + ix))
+        ny2 = max(0, min(self.model_h, y2 + iy))
+        if (nx2 - nx1) < 2 or (ny2 - ny1) < 2:
+            return None
+        out["bbox"] = [nx1, ny1, nx2, ny2]
+        raw_polys = get_detection_polygons(it)
+        if raw_polys:
+            max_x, max_y = self.model_w - 1, self.model_h - 1
+            shifted_polys = [
+                [[max(0, min(max_x, int(p[0]) + ix)), max(0, min(max_y, int(p[1]) + iy))] for p in poly]
+                for poly in raw_polys
             ]
-            if pts_list:
-                cv2.fillPoly(canvas, pts_list, 255)
-            else:
-                x1, y1, x2, y2 = [int(v) for v in it["bbox"]]
-                canvas[
-                    max(0, int(round(y1 * self.sy_to_work))) : min(self.work_h, int(round(y2 * self.sy_to_work))),
-                    max(0, int(round(x1 * self.sx_to_work))) : min(self.work_w, int(round(x2 * self.sx_to_work))),
-                ] = 255
-        soft = canvas.astype(np.float32) * (1.0 / 255.0)
-        return cv2.GaussianBlur(soft, (0, 0), sigmaX=blur_sigma, sigmaY=blur_sigma) if np.any(canvas) else soft
+            out["polygons"] = shifted_polys
+            out["polygon"] = shifted_polys[0]
+        return out
 
     def update(
         self,
         display_items: list[dict[str, Any]],
         visible_tracks: list[dict[str, Any]],
-        cardboard_mask: Optional[np.ndarray] = None,
     ) -> list[dict[str, Any]]:
         now_t = time.perf_counter()
-        dt = 0.10 if self._last_update_t is None else max(0.02, min(0.30, now_t - self._last_update_t))
-        self._last_update_t = now_t
 
         if not visible_tracks:
             self._states.clear()
@@ -441,12 +349,6 @@ class TemporalMaskStabilizer:
             if oid is not None:
                 grouped.setdefault((oid, lbl), []).append(it)
 
-        cb_hull_work = None
-        if isinstance(cardboard_mask, np.ndarray) and np.any(cardboard_mask):
-            cb_s = cv2.resize(cardboard_mask, (self.work_w, self.work_h), interpolation=cv2.INTER_NEAREST)
-            cb_hull_work = (cv2.dilate(cb_s, self._k_cb) > 0).astype(np.float32)
-
-        fade_factor = float(math.exp(-dt * 2.8))
         all_keys = list(dict.fromkeys(list(grouped.keys()) + list(self._states.keys())))
         stabilized: list[dict[str, Any]] = []
 
@@ -457,154 +359,64 @@ class TemporalMaskStabilizer:
                 self._states.pop(key, None)
                 continue
 
+            enter_hits = self._min_consecutive.get(lbl, 1)
             prev = self._states.get(key)
             incoming = grouped.get(key)
-            sdx, sdy = tr.get("shift", (0.0, 0.0))
-            sdx, sdy = float(sdx), float(sdy)
-            sc_x, sc_y = tr.get("scale", (1.0, 1.0))
-            sc_x, sc_y = float(sc_x), float(sc_y)
-            move_mag = float(math.hypot(sdx, sdy))
-            is_zooming = max(abs(sc_x - 1.0), abs(sc_y - 1.0)) >= 0.025
-            age_step = dt * (0.80 if (move_mag >= 6.0 or is_zooming) else 1.0)
-            is_sharp_defect = lbl in self._SHARP_DEFECT_LABELS
 
-            if prev is None:
-                if not incoming:
+            if incoming:
+                cur_conf = max(float(it.get("confidence", 0.0)) for it in incoming)
+                hits = (int(prev["hits"]) + 1) if prev is not None else 1
+                smooth_conf = ((0.60 * float(prev["conf"])) + (0.40 * cur_conf)) if prev is not None else cur_conf
+                confirmed = hits >= enter_hits
+                cloned = [
+                    c for c in (self._clone_and_shift_item(it, 0.0, 0.0, conf=smooth_conf) for it in incoming)
+                    if c is not None
+                ]
+                if not cloned:
                     self._states.pop(key, None)
                     continue
-                cur_soft = self._rasterize(incoming, blur_sigma=0.65 if is_sharp_defect else 0.85)
-                det_px = cur_soft >= (0.32 if is_sharp_defect else 0.35)
-                prob = cur_soft
-                age = np.zeros_like(prob)
-                hits = np.where(det_px, 1.0, 0.0).astype(np.float32)
-                active_bin = np.zeros(prob.shape, dtype=bool)
-                accum_dx, accum_dy = 0.0, 0.0
-                miss_ticks, label_hits = 0, 1.0
-                new_conf = max(float(it.get("confidence", 0.0)) for it in incoming)
-            else:
-                prev_prob: np.ndarray = prev["prob"]
-                prev_age: np.ndarray = prev["age"]
-                prev_hits: np.ndarray = prev["hits"]
-                prev_active: np.ndarray = prev["active_bin"]
-                if is_zooming:
-                    pcx, pcy = tr.get("prev_center", ((tr["bbox"][0] + tr["bbox"][2]) * 0.5, (tr["bbox"][1] + tr["bbox"][3]) * 0.5))
-                    piv_x, piv_y = float(pcx) * self.sx_to_work, float(pcy) * self.sy_to_work
-                    dx_w = float(prev["accum_dx"]) + (sdx * self.sx_to_work)
-                    dy_w = float(prev["accum_dy"]) + (sdy * self.sy_to_work)
-                    prob = self._warp_array_scale_shift(prev_prob, sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, False, 0.0)
-                    age = self._warp_array_scale_shift(prev_age, sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, False, 99.0)
-                    hits = self._warp_array_scale_shift(prev_hits, sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, False, 0.0)
-                    active_bin = self._warp_array_scale_shift(prev_active, sc_x, sc_y, piv_x, piv_y, dx_w, dy_w, True, 0.0)
-                    accum_dx, accum_dy = 0.0, 0.0
-                else:
-                    accum_dx = float(prev["accum_dx"]) + (sdx * self.sx_to_work)
-                    accum_dy = float(prev["accum_dy"]) + (sdy * self.sy_to_work)
-                    ix, iy = int(round(accum_dx)), int(round(accum_dy))
-                    if ix != 0 or iy != 0:
-                        prob = self._shift_array_int(prev_prob, ix, iy, 0.0)
-                        age = self._shift_array_int(prev_age, ix, iy, 99.0)
-                        hits = self._shift_array_int(prev_hits, ix, iy, 0.0)
-                        active_bin = self._shift_array_int(prev_active, ix, iy, False)
-                        accum_dx -= float(ix)
-                        accum_dy -= float(iy)
-                    else:
-                        prob, age, hits, active_bin = prev_prob.copy(), prev_age.copy(), prev_hits.copy(), prev_active.copy()
-                miss_ticks = int(prev["miss_ticks"])
-                label_hits = float(prev.get("label_hits", 1.0))
+                self._states[key] = {
+                    "items": cloned,
+                    "hits": hits,
+                    "miss_ticks": 0,
+                    "last_seen_t": now_t,
+                    "conf": smooth_conf,
+                    "confirmed": confirmed,
+                    "last_boxes": [list(it["bbox"]) for it in cloned],
+                }
+                if confirmed:
+                    stabilized.extend(cloned)
+                continue
 
-                if incoming:
-                    cur_soft = self._rasterize(incoming, blur_sigma=0.65 if is_sharp_defect else 0.85)
-                    cur_conf = max(float(it.get("confidence", 0.0)) for it in incoming)
-                    det_px = cur_soft >= (0.32 if is_sharp_defect else 0.35)
-                    label_hits = min(8.0, label_hits + 1.0)
-                    inherit_hits = min(3.0, label_hits)
-                    prev_nz = prob >= 0.35
-                    cur_cnt = int(np.count_nonzero(det_px))
-                    mask_shift_w = 0.0
-                    if cur_cnt > 0 and np.any(prev_nz):
-                        py_m, px_m = np.nonzero(prev_nz)
-                        cy_m, cx_m = np.nonzero(det_px)
-                        mdx_i = int(round(float(np.mean(cx_m)) - float(np.mean(px_m))))
-                        mdy_i = int(round(float(np.mean(cy_m)) - float(np.mean(py_m))))
-                        mask_shift_w = float(math.hypot(mdx_i, mdy_i))
-                        if mask_shift_w >= 2.0:
-                            prob = self._shift_array_int(prob, mdx_i, mdy_i, 0.0)
-                            age = self._shift_array_int(age, mdx_i, mdy_i, 99.0)
-                            hits = self._shift_array_int(hits, mdx_i, mdy_i, 0.0)
-                            active_bin = self._shift_array_int(active_bin, mdx_i, mdy_i, False)
-                            accum_dx, accum_dy = 0.0, 0.0
-
-                    ov_ratio = float(np.count_nonzero((prob >= 0.35) & det_px)) / float(max(1, cur_cnt))
-                    visual_shift = (move_mag >= 3.0) or is_zooming or (mask_shift_w >= 2.0) or (ov_ratio < 0.82)
-                    alpha_up = 0.92 if visual_shift else (0.58 if is_sharp_defect else 0.48)
-                    ema_up = ((1.0 - alpha_up) * prob) + (alpha_up * cur_soft)
-                    age = np.where(det_px, 0.0, age + age_step)
-                    hits = np.where(det_px, np.minimum(8.0, np.maximum(hits + 1.0, inherit_hits)), hits)
-                    earned_hold = self._earned_hold(hits, is_sharp_defect)
-                    in_hold = age <= earned_hold
-                    if visual_shift:
-                        hits = np.where(det_px, hits, hits * 0.55)
-                        prob = np.where(det_px, np.maximum(cur_soft, ema_up), prob * 0.16)
-                    else:
-                        missed_prob = np.where(in_hold, prob * 0.999, prob * fade_factor)
-                        hits = np.where((~det_px) & (~in_hold), hits * 0.90, hits)
-                        prob = np.where(det_px, np.maximum(prob * 0.96, ema_up), missed_prob)
-                    new_conf = (0.75 * float(prev["conf"])) + (0.25 * cur_conf)
-                    miss_ticks = 0
-                else:
-                    miss_ticks += 1
-                    age = age + age_step
-                    earned_hold = self._earned_hold(hits, is_sharp_defect)
-                    in_hold = (
-                        np.zeros_like(age, dtype=bool)
-                        if (miss_ticks >= 3 and (move_mag >= 5.0 or is_zooming))
-                        else ((age <= earned_hold) | ((hits >= 2.0) & (miss_ticks <= self.hold_ticks)))
-                    )
-                    prob = np.where(in_hold, prob * 0.999, prob * fade_factor)
-                    hits = np.where(in_hold, hits, hits * 0.90)
-                    if miss_ticks > self.hold_ticks:
-                        label_hits = max(0.0, label_hits * 0.92)
-                    new_conf = float(prev["conf"])
-
-            owner_clip = self._build_owner_clip(tr, None if (is_zooming or move_mag >= 6.0) else cb_hull_work, lbl)
-            prob = prob * owner_clip
-            hits = hits * owner_clip
-            if float(np.max(prob)) < (0.30 if is_sharp_defect else 0.34):
+            if prev is None or not prev.get("confirmed"):
                 self._states.pop(key, None)
                 continue
 
-            smooth_sigma = 0.65 if is_sharp_defect else 0.80
-            smooth_prob = cv2.GaussianBlur(prob, (0, 0), sigmaX=smooth_sigma, sigmaY=smooth_sigma)
-            enter_thr = 0.42 if is_sharp_defect else 0.46
-            keep_thr = 0.30 if is_sharp_defect else 0.34
-            new_active = (smooth_prob >= enter_thr) | (active_bin & (smooth_prob >= keep_thr))
-            bin_mask = new_active.astype(np.uint8) * 255
-            closed = cv2.morphologyEx(bin_mask, cv2.MORPH_CLOSE, self._k5)
-            opened = cv2.morphologyEx(closed, cv2.MORPH_OPEN, self._k3)
-            closed_cnt = int(np.count_nonzero(closed))
-            keep_open_ratio = 0.60 if is_sharp_defect else 0.50
-            bin_mask = opened if (closed_cnt > 0 and int(np.count_nonzero(opened)) >= int(closed_cnt * keep_open_ratio)) else closed
-            min_poly_area = max(3.5, self._min_contour_area * 0.70) if is_sharp_defect else self._min_contour_area
-            polys = contours_to_polygons(
-                bin_mask,
-                offset_x=accum_dx,
-                offset_y=accum_dy,
-                min_area=min_poly_area,
-                scale_x=self.sx_to_model,
-                scale_y=self.sy_to_model,
-                limit_w=self.model_w,
-                limit_h=self.model_h,
-            )
-            if not polys:
-                if incoming:
-                    self._store_state(key, prob, age, hits, new_active, accum_dx, accum_dy, new_conf, miss_ticks, label_hits, [list(it["bbox"]) for it in incoming])
-                else:
-                    self._states.pop(key, None)
+            miss_ticks = int(prev["miss_ticks"]) + 1
+            sdx, sdy = tr.get("shift", (0.0, 0.0))
+            sdx, sdy = float(sdx), float(sdy)
+            sc_x, sc_y = tr.get("scale", (1.0, 1.0))
+            move_mag = float(math.hypot(sdx, sdy))
+            is_zooming = max(abs(float(sc_x) - 1.0), abs(float(sc_y) - 1.0)) >= 0.04
+            eff_hold_ticks = min(1, self.hold_ticks) if (move_mag >= 12.0 or is_zooming) else self.hold_ticks
+
+            if miss_ticks > eff_hold_ticks or (now_t - float(prev["last_seen_t"])) > self.hold_sec:
+                self._states.pop(key, None)
                 continue
 
-            extracted = [make_polygon_detection(lbl, new_conf, [poly]) for poly in polys]
-            self._store_state(key, prob, age, hits, bin_mask > 0, accum_dx, accum_dy, new_conf, miss_ticks, label_hits, [list(it["bbox"]) for it in extracted])
-            stabilized.extend(extracted)
+            shifted = [
+                c for c in (self._clone_and_shift_item(it, sdx, sdy) for it in prev["items"])
+                if c is not None
+            ]
+            if not shifted:
+                self._states.pop(key, None)
+                continue
+
+            prev["items"] = shifted
+            prev["miss_ticks"] = miss_ticks
+            prev["last_boxes"] = [list(it["bbox"]) for it in shifted]
+            stabilized.extend(shifted)
+
         return stabilized
 
 
@@ -624,9 +436,9 @@ class AsyncInferenceWorker:
         self.conf_threshold = conf_threshold
         self.station_spec = get_station_spec(station)
         self._source_fps = float(source_fps)
+        self._user_min_consecutive = dict(min_consecutive_by_class or {})
         merged_rules = dict(self.station_spec.min_consecutive_by_class)
-        merged_rules.update(min_consecutive_by_class or {})
-        self.temporal_filter = {"min_consecutive": merged_rules, "streaks": {}}
+        merged_rules.update(self._user_min_consecutive)
         self.box_tracker = create_box_tracker(
             source_fps=source_fps,
             exit_timeout_sec=1.00,
@@ -639,7 +451,12 @@ class AsyncInferenceWorker:
         self._work_event, self._idle_event, self._stop_event = threading.Event(), threading.Event(), threading.Event()
         self._idle_event.set()
         self._pending, self._busy, self._infer_count = None, False, 0
-        self._mask_stabilizer = TemporalMaskStabilizer(model_size=model_size, work_size=(280, 280))
+        self._mask_stabilizer = TemporalMaskStabilizer(
+            model_size=model_size,
+            hold_ticks=3,
+            hold_sec=0.30,
+            min_consecutive_by_class=merged_rules,
+        )
         self._latest_state: dict[str, Any] = {
             "display_yolo_items": [],
             "visible_tracks": [],
@@ -657,8 +474,9 @@ class AsyncInferenceWorker:
         with self._tracker_lock:
             self.station_spec = new_spec
             self.box_tracker["max_boxes"] = max(1, int(new_spec.max_boxes))
-            self.temporal_filter["streaks"].clear()
-            self._mask_stabilizer._states.clear()
+            merged_rules = dict(new_spec.min_consecutive_by_class)
+            merged_rules.update(self._user_min_consecutive)
+            self._mask_stabilizer.reset(min_consecutive_by_class=merged_rules)
             for tr in self.box_tracker["active"].values():
                 tr["defects"].clear()
                 tr["defect_locked"] = False
@@ -720,7 +538,6 @@ class AsyncInferenceWorker:
                 self.hsv_config,
                 conf_threshold=self.conf_threshold,
                 prev_boxes=prev_boxes,
-                temporal_filter=self.temporal_filter,
                 station=active_spec,
                 continuation_boxes_by_label=cont_boxes,
             )
@@ -739,7 +556,7 @@ class AsyncInferenceWorker:
                     tr["bbox"] for tr in visible_tracks if tr.get("status") in ("FAIL", "REJECT") or tr.get("defect_locked")
                 ]
                 display_items = suppress_normal_fail(det["yolo_items"], extra_fail_boxes=extra_fail) + det["extra_visual_items"]
-                display_items = self._mask_stabilizer.update(display_items, visible_tracks, cardboard_mask=det["cardboard_hull"])
+                display_items = self._mask_stabilizer.update(display_items, visible_tracks)
                 commit_visible_track_status(self.box_tracker, visible_tracks, display_items, min_visible_ticks=2)
 
             tracks_snap = [
@@ -770,114 +587,7 @@ class AsyncInferenceWorker:
                     self._idle_event.set()
 
 
-class IoTBridgeServer:
-
-    def __init__(self, host="127.0.0.1", port=8765):
-        self.host, self.port = str(host), int(port)
-        self._lock = threading.Lock()
-        self._snapshot = {"display_yolo_items": [], "visible_tracks": [], "banner_status": "", "elapsed_ms": 0.0}
-        self._last_trigger_tag, self._last_trigger_t = "", 0.0
-        self._server = None
-
-    def update_snapshot(self, display_yolo_items, visible_tracks, banner_status, elapsed_ms) -> None:
-        item_labels = [
-            {"label": str(it.get("label", ""))}
-            for it in (display_yolo_items or [])
-            if it.get("label")
-        ]
-        track_views = [
-            {
-                "status": str(tr.get("status", "")),
-                "defect_locked": bool(tr.get("defect_locked", False)),
-                "defects": tuple(str(d) for d in tr.get("defects", ()) if str(d)),
-            }
-            for tr in (visible_tracks or [])
-        ]
-        with self._lock:
-            self._snapshot = {
-                "display_yolo_items": item_labels,
-                "visible_tracks": track_views,
-                "banner_status": str(banner_status or ""),
-                "elapsed_ms": float(elapsed_ms or 0.0),
-            }
-
-    def get_hud_suffix(self, ttl_sec=5.0) -> str:
-        with self._lock:
-            return self._last_trigger_tag if (self._last_trigger_tag and (time.perf_counter() - self._last_trigger_t) <= ttl_sec) else ""
-
-    def evaluate_station(self, station_id: int) -> dict[str, Any]:
-        with self._lock:
-            snap = dict(self._snapshot)
-        raw_defects = {
-            *{str(it.get("label", "")) for it in snap["display_yolo_items"] if it.get("label") and it.get("label") != "Normal_PASS"},
-            *{str(d) for tr in snap["visible_tracks"] for d in tr.get("defects", ()) if str(d)},
-        }
-        try:
-            st_spec = get_station_spec(int(station_id))
-            target_set = set(st_spec.target_defects)
-            defects = sorted(d for d in raw_defects if d in target_set)
-            has_fail = bool(defects)
-        except ValueError:
-            defects = sorted(raw_defects)
-            has_fail = any(tr.get("status") == "FAIL" or tr.get("defect_locked") for tr in snap["visible_tracks"])
-        status = "FAIL" if (defects or has_fail) else "PASS"
-        with self._lock:
-            self._last_trigger_tag, self._last_trigger_t = f"IOT ST{station_id}:{status}", time.perf_counter()
-        print(f"[IOT-BRIDGE] ST{station_id} -> {status} ({', '.join(defects) if defects else 'Normal'})")
-        return {
-            "station_id": int(station_id),
-            "status": status,
-            "defects": defects,
-            "banner_status": snap["banner_status"],
-            "elapsed_ms": round(float(snap["elapsed_ms"]), 2),
-        }
-
-    def start(self):
-        if self.port <= 0:
-            return self
-        bridge_ref = self
-
-        class _Handler(BaseHTTPRequestHandler):
-            def do_POST(self):
-                if self.path != "/inspect":
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                n = int(self.headers.get("Content-Length", 0))
-                try:
-                    body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
-                except ValueError:
-                    body = {}
-                resp = json.dumps(bridge_ref.evaluate_station(int(body.get("station_id", 1)))).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(resp)))
-                self.end_headers()
-                self.wfile.write(resp)
-
-            def log_message(self, format, *args):
-                return
-
-        try:
-            self._server = HTTPServer((self.host, self.port), _Handler)
-            threading.Thread(target=self._server.serve_forever, name="VisionIoTBridge", daemon=True).start()
-            print(f"[IOT-BRIDGE] http://{self.host}:{self.port}/inspect")
-        except OSError as exc:
-            print(f"[IOT-BRIDGE] Port {self.port} sibuk ({exc}) -> nonaktif")
-            self._server = None
-        return self
-
-    def stop(self) -> None:
-        if self._server is not None:
-            try:
-                self._server.shutdown()
-                self._server.server_close()
-            except Exception:
-                pass
-            self._server = None
-
-
-def _run_camera_streams(
+def run_camera_streams(
     source_caps: list[Any],
     ncnn_model,
     hsv_config,
@@ -888,11 +598,11 @@ def _run_camera_streams(
     enable_preview: bool = True,
     fullscreen: bool = True,
     camera_label: str = "",
-    iot_bridge_port: int = 8765,
     cam_slot: int = 1,
-) -> None:
+    web_sync_url: str = DEFAULT_API_URL,
+) -> Optional[int]:
     if not source_caps:
-        return
+        return None
     station_spec = get_station_spec(station)
     is_single = len(source_caps) == 1
     custom_label = str(camera_label or "").strip() if is_single else ""
@@ -901,8 +611,12 @@ def _run_camera_streams(
     source_fps = float(raw_fps) if (raw_fps is not None and 1.0 < raw_fps <= 120.0) else 30.0
     model_w, model_h = _get_model_size(ncnn_model)
     base_ref = np.zeros((model_h, model_w, 3), dtype=np.uint8)
-    iot_bridge = IoTBridgeServer(port=iot_bridge_port).start() if iot_bridge_port > 0 else None
     fail_capture = FailCaptureManager(capture_dir=DEFAULT_CAPTURE_DIR)
+    web_sync = WebsiteSyncClient(endpoint_url=web_sync_url).start() if str(web_sync_url or "").strip() else None
+    live_sync = LiveCartonSyncTracker(web_sync) if web_sync is not None else None
+    if web_sync is not None:
+        health_tag = "ONLINE" if web_sync.check_health() else "OFFLINE (failover aktif)"
+        print(f"[WEB-SYNC] {web_sync.endpoint_url} | status={health_tag}")
 
     streams = []
     for idx, cap in enumerate(source_caps):
@@ -911,10 +625,10 @@ def _run_camera_streams(
         streams.append({
             "cap": cap,
             "slot": slot_i,
+            "station_spec": station_spec,
             "cam_spec": cam_spec,
             "base_label": custom_label or cam_spec.hud_label,
             "grabber": LatestFrameGrabber(cap).start(),
-            "motion": MaskMotionTracker(model_size=(model_w, model_h)),
             "worker": AsyncInferenceWorker(
                 ncnn_model,
                 hsv_config,
@@ -926,12 +640,14 @@ def _run_camera_streams(
             "last_seq": 0,
             "frame_idx": 0,
             "last_panel": None,
+            "motion_follower": BoxMotionFollower(model_size=(model_w, model_h)),
         })
 
     writer = None
     processed, written = 0, 0
     stream_start_t, prev_fps_t, smooth_fps = None, time.perf_counter(), source_fps
     total_wall_t = time.perf_counter()
+    next_station_id: Optional[int] = None
 
     try:
         while True:
@@ -949,10 +665,10 @@ def _run_camera_streams(
                     any_alive = True
                     st["last_seq"] = st["frame_idx"] = cam_seq
                     frame_roi = crop_station_roi(frame, st["cam_spec"].roi_norm)
-                    st["motion"].push_frame(frame_roi, cam_seq)
                     st["worker"].submit_latest(frame_roi, cam_seq)
                     state = st["worker"].get_latest_state()
-                    disp_items, vis_tracks = st["motion"].align_state(state, cam_seq)
+                    disp_items = state["display_yolo_items"]
+                    vis_tracks = st["motion_follower"].update(frame_roi, state["visible_tracks"], state["infer_count"])
                     banner, elapsed_ms = str(state["banner_status"]), float(state["infer_ms"])
                     all_items.extend(disp_items)
                     all_tracks.extend(vis_tracks)
@@ -960,12 +676,6 @@ def _run_camera_streams(
                     last_banner, last_tracks = banner, vis_tracks
 
                     active_cam = st["base_label"]
-                    if iot_bridge is not None:
-                        if is_single:
-                            iot_bridge.update_snapshot(disp_items, vis_tracks, banner, elapsed_ms)
-                        suffix = iot_bridge.get_hud_suffix()
-                        if suffix:
-                            active_cam = f"{active_cam} - {suffix}"
 
                     panel = render_inspection_frame(
                         base_frame=base_ref,
@@ -981,7 +691,7 @@ def _run_camera_streams(
                     fail_capture.capture_if_needed(
                         frame_bgr=panel,
                         visible_tracks=vis_tracks,
-                        station_code=station_spec.code,
+                        station_code=st["station_spec"].code,
                         camera_id=st["cam_spec"].camera_id,
                     )
                     if not is_single:
@@ -993,8 +703,16 @@ def _run_camera_streams(
 
             if not any_alive or not panels:
                 break
-            if (not is_single) and iot_bridge is not None:
-                iot_bridge.update_snapshot(all_items, all_tracks, get_banner_status(all_tracks), max_infer_ms)
+            if live_sync is not None:
+                live_sync.observe(
+                    station_no=station_spec.station_id,
+                    station_name=f"Station {station_spec.station_id}",
+                    visible_tracks=all_tracks,
+                    display_items=all_items,
+                    cam1_frame=panels[0] if len(panels) >= 1 else None,
+                    cam2_frame=panels[1] if len(panels) >= 2 else None,
+                    inference_ms=max_infer_ms,
+                )
 
             display_frame = panels[0] if len(panels) == 1 else np.hstack(panels)
             processed += 1
@@ -1019,22 +737,19 @@ def _run_camera_streams(
                 )
 
             if enable_preview:
-                action = show_preview(display_frame=display_frame, wait_ms=1, fullscreen=fullscreen, allow_station_keys=is_single)
+                action = show_preview(display_frame=display_frame, wait_ms=1, fullscreen=fullscreen, allow_station_keys=True)
                 if action == "quit":
                     break
-                if is_single and action.startswith("station:"):
+                if action.startswith("station:"):
                     new_sid = int(action.split(":", 1)[1])
                     if new_sid != station_spec.station_id:
-                        station_spec = streams[0]["worker"].set_station(new_sid)
-                        fail_capture.reset()
-                        streams[0]["cam_spec"] = station_spec.get_camera(streams[0]["slot"])
-                        if not custom_label:
-                            streams[0]["base_label"] = streams[0]["cam_spec"].hud_label
+                        next_station_id = new_sid
+                        break
     except KeyboardInterrupt:
         print("\n[STOP] Dihentikan (Ctrl+C)")
 
-    if iot_bridge is not None:
-        iot_bridge.stop()
+    if live_sync is not None:
+        live_sync.flush_and_stop()
     fail_capture.stop()
     for st in streams:
         st["grabber"].stop()
@@ -1042,21 +757,18 @@ def _run_camera_streams(
         st["cap"].release()
     if writer is not None:
         writer.release()
-    if enable_preview:
+    if enable_preview and next_station_id is None:
         close_windows()
 
     wall_s = round(time.perf_counter() - total_wall_t, 2)
     dur_out = (written / source_fps) if source_fps > 0 else 0.0
     mode_tag = station_spec.code if is_single else f"{station_spec.code} (Dual-Cam)"
-    print(f"[DONE] {mode_tag} | {processed} frame | {round(source_fps, 2)} fps | out={round(dur_out, 2)}s | wall={wall_s}s | fail_cap={fail_capture.saved_count}")
-
-
-def run_stream_loop(source_cap, ncnn_model, hsv_config, **kwargs):
-    _run_camera_streams([source_cap], ncnn_model, hsv_config, **kwargs)
-
-
-def run_dual_stream_loop(source_caps: list[Any], ncnn_model, hsv_config, station: Union[int, str, VisionStationSpec], **kwargs):
-    _run_camera_streams(source_caps, ncnn_model, hsv_config, station=station, **kwargs)
+    sync_tag = ""
+    if web_sync is not None:
+        ws_st = web_sync.get_stats()
+        sync_tag = f" | web_sync=sent:{ws_st['sent_count']},pending:{ws_st['failover_pending']}"
+    print(f"[DONE] {mode_tag} | {processed} frame | {round(source_fps, 2)} fps | out={round(dur_out, 2)}s | wall={wall_s}s | fail_cap={fail_capture.saved_count}{sync_tag}")
+    return next_station_id
 
 
 def create_vision_context(model_path: Optional[str] = None, use_vulkan: bool = True) -> dict[str, Any]:
@@ -1068,97 +780,14 @@ def create_vision_context(model_path: Optional[str] = None, use_vulkan: bool = T
     return {"model_path": target, "ncnn_model": model, "hsv_config": hsv_cfg}
 
 
-def inspect_frame(
-    frame_bgr: np.ndarray,
-    ncnn_model: Any,
-    hsv_config: dict[str, Any],
-    enable_hsv: Optional[bool] = None,
-    conf_threshold: Optional[float] = None,
-    station: Optional[Union[int, str, VisionStationSpec]] = None,
-) -> dict[str, Any]:
-    start_t = time.perf_counter()
-    spec = get_station_spec(station)
-    det = run_frame_detectors(
-        frame_bgr,
-        ncnn_model,
-        hsv_config,
-        conf_threshold=conf_threshold,
-        enable_hsv=enable_hsv,
-        station=spec,
-    )
-    extra_fail = [it["bbox"] for it in det["extra_visual_items"]]
-    display_items = [
-        it
-        for it in (suppress_normal_fail(det["yolo_items"], extra_fail_boxes=extra_fail) + det["extra_visual_items"])
-        if str(it.get("label") or "").strip() != "Normal_PASS"
-    ]
-    defects = sorted({str(it.get("label", "")) for it in display_items if it.get("label")})
-    return {
-        "station_id": spec.station_id,
-        "station_code": spec.code,
-        "status": "FAIL" if defects else "PASS",
-        "defects": defects,
-        "base_640": det["base_640"],
-        "cardboard_boxes": det["cardboard_boxes"],
-        "display_items": display_items,
-        "elapsed_ms": (time.perf_counter() - start_t) * 1000.0,
-    }
-
-
-def inspect_station(
-    station: Union[int, str, VisionStationSpec],
-    captured_frames: list[tuple[str, Optional[np.ndarray]]],
-    ncnn_model: Any,
-    hsv_config: dict[str, Any],
-    conf_threshold: Optional[float] = None,
-) -> dict[str, Any]:
-    spec = get_station_spec(station)
-    cam_by_id = {c.camera_id: c for c in spec.cameras}
-    all_defects: set[str] = set()
-    total_ms = 0.0
-    chosen_base = None
-    chosen_items: list[dict[str, Any]] = []
-    cam_results: list[dict[str, Any]] = []
-
-    for idx, (cam_id, frame_bgr) in enumerate(captured_frames):
-        if frame_bgr is None:
-            continue
-        cam_spec = cam_by_id.get(str(cam_id), spec.get_camera(idx + 1))
-        roi_frame = crop_station_roi(frame_bgr, cam_spec.roi_norm)
-        res = inspect_frame(
-            frame_bgr=roi_frame,
-            ncnn_model=ncnn_model,
-            hsv_config=hsv_config,
-            conf_threshold=conf_threshold,
-            station=spec,
-        )
-        total_ms += float(res["elapsed_ms"])
-        all_defects.update(res["defects"])
-        cam_results.append({"camera_id": cam_spec.camera_id, "status": res["status"], "defects": res["defects"], "elapsed_ms": res["elapsed_ms"]})
-        if chosen_base is None or res["status"] == "FAIL":
-            chosen_base = res["base_640"]
-            chosen_items = list(res["display_items"])
-
-    sorted_defects = sorted(all_defects)
-    return {
-        "station_id": spec.station_id,
-        "station_code": spec.code,
-        "status": "FAIL" if sorted_defects else "PASS",
-        "defects": sorted_defects,
-        "cameras": cam_results,
-        "base_640": chosen_base,
-        "display_items": chosen_items,
-        "elapsed_ms": total_ms,
-    }
-
-
 def parse_args():
     parser = argparse.ArgumentParser(description="Real-time webcam packaging inspection (per-station)")
     parser.add_argument("--station", type=str, default="1", help="Stasiun: 1/biru, 2/segel, 3/robek, 4/bocor (default: 1)")
     parser.add_argument("--cam-slot", type=int, default=1, help="Slot kamera pada stasiun 2-kamera (1=kiri, 2=kanan)")
-    parser.add_argument("--camera", type=int, default=None, help="Override indeks webcam tunggal (default: ikut config stasiun / 0)")
-    parser.add_argument("--cameras", type=int, nargs=2, default=None, help="Jalankan dual-kamera dengan 2 indeks webcam (untuk ST3/ST4)")
-    parser.add_argument("--dual-cam", action="store_true", help="Aktifkan mode 2 kamera otomatis sesuai config ST3/ST4")
+    parser.add_argument("--camera", type=int, default=None, help="Override indeks webcam tunggal (memaksa mode single-cam)")
+    parser.add_argument("--cameras", type=int, nargs=2, default=None, help="Jalankan dual-kamera dengan 2 indeks webcam (default: idx=0 & idx=1 DroidCam)")
+    parser.add_argument("--dual-cam", action="store_true", help="Paksa mode 2 kamera (aktif otomatis bila idx=0 & idx=1 tersedia)")
+    parser.add_argument("--single-cam", action="store_true", help="Paksa mode 1 kamera saja")
     parser.add_argument("--list-stations", action="store_true", help="Tampilkan daftar stasiun & detektor lalu keluar")
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL_PATH, help="Folder model NCNN")
     parser.add_argument("--conf", type=float, default=None, help="Override confidence global (default: DEFAULT_CLASS_CONF_THRESHOLDS)")
@@ -1169,37 +798,96 @@ def parse_args():
     parser.add_argument("--windowed", action="store_true", help="Tampilkan preview mode jendela biasa")
     parser.add_argument("--camera-label", type=str, default="", help="Override label kamera/stasiun pada HUD")
     parser.add_argument("--cpu", action="store_true", help="Paksa NCNN berjalan di CPU")
-    parser.add_argument("--iot-port", type=int, default=8765, help="Port HTTP bridge IoT (0 untuk nonaktifkan)")
+    parser.add_argument("--api-url", type=str, default=DEFAULT_API_URL, help="Endpoint API Laravel untuk sinkronisasi hasil inspeksi")
+    parser.add_argument("--no-web-sync", action="store_true", help="Nonaktifkan pengiriman otomatis ke website Laravel")
     return parser.parse_args()
 
 
-def open_working_usb_camera(preferred_index: int = 0, max_index: int = 6, exclude_indices: Optional[set[int]] = None, cam_id: str = ""):
+def open_working_usb_camera(
+    preferred_index: int = 0,
+    max_index: int = 6,
+    exclude_indices: Optional[set[int]] = None,
+    cam_id: str = "",
+    fallback_indices: tuple[int, ...] = FALLBACK_CAMERA_INDICES,
+    strict_index: bool = False,
+):
     excluded = set(exclude_indices or ())
-    order = [int(preferred_index)] + [i for i in range(max_index) if i != int(preferred_index)]
+    if strict_index:
+        order = [int(preferred_index)]
+    else:
+        order = [int(preferred_index)]
+        for fb in fallback_indices:
+            if int(fb) not in order:
+                order.append(int(fb))
+        for i in range(max_index):
+            if i not in order:
+                order.append(i)
     for idx in order:
         if idx in excluded:
             continue
-        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-        if not cap.isOpened():
-            cap = cv2.VideoCapture(idx)
-        if not cap.isOpened():
+        for api in (cv2.CAP_DSHOW, cv2.CAP_ANY):
+            cap = cv2.VideoCapture(idx, api)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            ok, frame = False, None
+            for attempt in range(20):
+                r, f = cap.read()
+                if r and f is not None and float(np.std(f)) > 1.0:
+                    ok, frame = True, f
+                    break
+                if attempt < 19:
+                    time.sleep(0.05)
+            if ok and frame is not None:
+                if idx != int(preferred_index):
+                    tag = f" ({cam_id})" if cam_id else ""
+                    print(f"[CAM] idx={preferred_index} gagal/hitam -> fallback ke idx={idx}{tag}")
+                return cap, idx
             cap.release()
-            continue
-        ok, frame = cap.read()
-        if ok and frame is not None and float(np.std(frame)) > 1.0:
-            if idx != int(preferred_index):
-                tag = f" ({cam_id})" if cam_id else ""
-                print(f"[CAM] idx={preferred_index} gagal/hitam -> fallback ke idx={idx}{tag}")
-            return cap, idx
-        cap.release()
     return None, int(preferred_index)
 
 
 def _configure_capture(cap) -> None:
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter.fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+
+def _open_camera_pair(
+    preferred_indices: list[int],
+    cam_ids: list[str],
+    fallback_indices: tuple[int, int] = FALLBACK_CAMERA_INDICES,
+) -> tuple[list[Any], list[int], bool]:
+    """Buka 2 kamera sesuai indeks prioritas; jika tidak lengkap, fallback bersih ke (idx=0, idx=1 DroidCam)."""
+    caps, opened_idxs, used = [], [], set()
+    for idx, cid in zip(preferred_indices[:2], cam_ids[:2]):
+        cap_i, actual_i = open_working_usb_camera(idx, exclude_indices=used, cam_id=cid, strict_index=True)
+        if cap_i is not None:
+            _configure_capture(cap_i)
+            caps.append(cap_i)
+            opened_idxs.append(actual_i)
+            used.add(actual_i)
+    if len(caps) == 2:
+        return caps, opened_idxs, False
+
+    for c in caps:
+        c.release()
+    if tuple(preferred_indices[:2]) == tuple(fallback_indices[:2]):
+        return [], [], False
+
+    fb_caps, fb_idxs, fb_used = [], [], set()
+    for fb_idx, cid in zip(fallback_indices[:2], cam_ids[:2]):
+        cap_i, actual_i = open_working_usb_camera(fb_idx, exclude_indices=fb_used, cam_id=cid, strict_index=True)
+        if cap_i is not None:
+            _configure_capture(cap_i)
+            fb_caps.append(cap_i)
+            fb_idxs.append(actual_i)
+            fb_used.add(actual_i)
+    if len(fb_caps) == 2:
+        return fb_caps, fb_idxs, True
+    for c in fb_caps:
+        c.release()
+    return [], [], False
 
 
 def main():
@@ -1230,63 +918,68 @@ def main():
         }
         conf_str = ", ".join(f"{short_k.get(k, k)}={v}" for k, v in DEFAULT_CLASS_CONF_THRESHOLDS.items())
     print(f"[MODEL] {model_name} | conf: {conf_str} | robek_min_frames={temporal_rules['Kemasan Robek_FAIL']}")
-    print("[KEY] 1-4: stasiun | ESC: keluar")
+    print("[KEY] 1: ST1 (idx=0) | 2: ST2 (idx=1 DroidCam) | 3: ST3 (2-cam) | 4: ST4 (2-cam) | ESC: keluar")
 
-    use_dual = bool(args.cameras) or (bool(args.dual_cam) and len(station_spec.cameras) >= 2)
-    if use_dual:
-        cam_indices = list(args.cameras) if args.cameras else [c.device_index for c in station_spec.cameras[:2]]
-        caps, used_idxs = [], set()
-        for slot_i, idx in enumerate(cam_indices):
-            cid = station_spec.cameras[slot_i].camera_id if slot_i < len(station_spec.cameras) else f"CAM{slot_i + 1}"
-            cap_i, actual_i = open_working_usb_camera(idx, exclude_indices=used_idxs, cam_id=cid)
-            if cap_i is not None:
-                _configure_capture(cap_i)
-                caps.append(cap_i)
-                used_idxs.add(actual_i)
-                if actual_i == int(idx):
-                    print(f"[CAM] Dual-cam idx={actual_i} ({cid})")
-        if len(caps) >= 2:
-            run_dual_stream_loop(
-                source_caps=caps,
-                ncnn_model=ctx["ncnn_model"],
-                hsv_config=ctx["hsv_config"],
-                station=station_spec,
-                conf_threshold=args.conf,
-                min_consecutive_by_class=temporal_rules,
-                record_path=rec_path,
-                enable_preview=not args.no_preview,
-                fullscreen=not args.windowed,
-                iot_bridge_port=args.iot_port,
-            )
+    current_station: Optional[Union[int, str, VisionStationSpec]] = station_spec
+    force_single = (args.camera is not None) or bool(args.single_cam)
+    while current_station is not None:
+        active_spec = get_station_spec(current_station)
+        if active_spec.station_id != station_spec.station_id:
+            print(format_station_summary(active_spec))
+            station_spec = active_spec
+
+        # Stasiun 1 (idx=0) & Stasiun 2 (idx=1 DroidCam) = 1 kamera per window;
+        # Stasiun 3 & Stasiun 4 = 2 kamera (otomatis fallback ke idx=0 & idx=1 DroidCam)
+        want_dual = (not force_single) and (bool(args.cameras) or len(active_spec.cameras) >= 2)
+        if want_dual:
+            pair_indices = [int(args.cameras[0]), int(args.cameras[1])] if args.cameras else [c.device_index for c in active_spec.cameras[:2]]
+            pair_cids = [active_spec.get_camera(i + 1).camera_id for i in range(2)]
+            caps, opened_idxs, used_fb = _open_camera_pair(pair_indices, pair_cids, fallback_indices=FALLBACK_CAMERA_INDICES)
+            if len(caps) == 2:
+                if used_fb:
+                    print(f"[CAM] Fallback {active_spec.code} -> idx={opened_idxs[0]} ({pair_cids[0]}) & idx={opened_idxs[1]} ({pair_cids[1]} / DroidCam)")
+                else:
+                    print(f"[CAM] Dual-cam idx={opened_idxs[0]} ({pair_cids[0]}) & idx={opened_idxs[1]} ({pair_cids[1]})")
+                current_station = run_camera_streams(
+                    source_caps=caps,
+                    ncnn_model=ctx["ncnn_model"],
+                    hsv_config=ctx["hsv_config"],
+                    station=active_spec,
+                    conf_threshold=args.conf,
+                    min_consecutive_by_class=temporal_rules,
+                    record_path=rec_path,
+                    enable_preview=not args.no_preview,
+                    fullscreen=not args.windowed,
+                    web_sync_url="" if args.no_web_sync else args.api_url,
+                )
+                continue
+            print("[CAM] Dual-cam (idx=0 & idx=1) tidak lengkap -> fallback single-cam")
+
+        cam_spec = active_spec.get_camera(args.cam_slot)
+        preferred_cam = args.camera if args.camera is not None else cam_spec.device_index
+        fb_order = (PRIMARY_CAM2_INDEX, PRIMARY_CAM1_INDEX) if (args.cam_slot == 2 or active_spec.station_id == 2) else FALLBACK_CAMERA_INDICES
+        cap, active_cam_idx = open_working_usb_camera(preferred_cam, cam_id=cam_spec.camera_id, fallback_indices=fb_order)
+        if cap is None:
+            print(f"[CAM] Gagal buka webcam (mulai idx={preferred_cam})")
             return
-        for c in caps:
-            c.release()
-        print("[CAM] Dual-cam gagal -> fallback single-cam")
+        if active_cam_idx == int(preferred_cam):
+            print(f"[CAM] idx={active_cam_idx} ({cam_spec.camera_id})")
+        _configure_capture(cap)
 
-    cam_spec = station_spec.get_camera(args.cam_slot)
-    preferred_cam = args.camera if args.camera is not None else cam_spec.device_index
-    cap, active_cam_idx = open_working_usb_camera(preferred_cam, cam_id=cam_spec.camera_id)
-    if cap is None:
-        print(f"[CAM] Gagal buka webcam (mulai idx={preferred_cam})")
-        return
-    if active_cam_idx == int(preferred_cam):
-        print(f"[CAM] idx={active_cam_idx} ({cam_spec.camera_id})")
-    _configure_capture(cap)
-
-    run_stream_loop(
-        source_cap=cap,
-        ncnn_model=ctx["ncnn_model"],
-        hsv_config=ctx["hsv_config"],
-        conf_threshold=args.conf,
-        min_consecutive_by_class=temporal_rules,
-        record_path=rec_path,
-        enable_preview=not args.no_preview,
-        fullscreen=not args.windowed,
-        camera_label=args.camera_label,
-        iot_bridge_port=args.iot_port,
-        station=station_spec,
-        cam_slot=args.cam_slot,
-    )
+        current_station = run_camera_streams(
+            source_caps=[cap],
+            ncnn_model=ctx["ncnn_model"],
+            hsv_config=ctx["hsv_config"],
+            conf_threshold=args.conf,
+            min_consecutive_by_class=temporal_rules,
+            record_path=rec_path,
+            enable_preview=not args.no_preview,
+            fullscreen=not args.windowed,
+            camera_label=args.camera_label,
+            station=active_spec,
+            cam_slot=args.cam_slot,
+            web_sync_url="" if args.no_web_sync else args.api_url,
+        )
 
 
 if __name__ == "__main__":

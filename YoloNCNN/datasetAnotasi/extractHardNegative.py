@@ -5,7 +5,8 @@ import numpy as np
 from ultralytics import YOLO
 from ultralytics.engine.results import Results
 
-BASE_DETECTION_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_ANOTASI_DIR = os.path.dirname(os.path.abspath(__file__))
+BASE_DETECTION_DIR = os.path.dirname(BASE_ANOTASI_DIR)
 BASE_VISION_DIR = os.path.dirname(BASE_DETECTION_DIR)
 PROJECT_ROOT_DIR = os.path.dirname(BASE_VISION_DIR)
 

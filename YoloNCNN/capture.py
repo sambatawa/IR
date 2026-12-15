@@ -26,6 +26,13 @@ def _defects_slug(defects: Optional[Collection[str]]) -> str:
     return "-".join(names[:3]) if names else "FAIL"
 
 
+def _station_folder(station_code: str) -> str:
+    match = re.search(r"station[_\s-]*(\d+)", str(station_code or ""), re.IGNORECASE)
+    if match:
+        return f"station_{match.group(1)}"
+    return _slug(station_code, "station_unknown").lower()
+
+
 def build_capture_path(
     capture_dir: str = DEFAULT_CAPTURE_DIR,
     station_code: str = "STATION_1_BIRU",
@@ -33,12 +40,15 @@ def build_capture_path(
     defects: Optional[Collection[str]] = None,
     seq: int = 0,
 ) -> str:
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    now = datetime.now()
+    date_folder = now.strftime("%Y-%m-%d")
+    ts = now.strftime("%Y%m%d_%H%M%S_%f")[:-3]
     st_tag = _slug(station_code, "ST")
+    st_folder = _station_folder(station_code)
     cam_tag = _slug(camera_id, "CAM")
     def_tag = _defects_slug(defects)
     suffix = f"_{seq}" if seq > 0 else ""
-    return os.path.join(capture_dir, f"FAIL_{st_tag}_{cam_tag}_{def_tag}_{ts}{suffix}.jpg")
+    return os.path.join(capture_dir, date_folder, st_folder, f"FAIL_{st_tag}_{cam_tag}_{def_tag}_{ts}{suffix}.jpg")
 
 
 def save_fail_capture(
@@ -49,8 +59,8 @@ def save_fail_capture(
     defects: Optional[Collection[str]] = None,
     jpeg_quality: int = 92,
 ) -> str:
-    os.makedirs(capture_dir, exist_ok=True)
     path = build_capture_path(capture_dir, station_code, camera_id, defects)
+    os.makedirs(os.path.dirname(path) or capture_dir, exist_ok=True)
     cv2.imwrite(path, frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
     return path
 

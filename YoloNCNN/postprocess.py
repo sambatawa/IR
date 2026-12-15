@@ -6,14 +6,14 @@ import numpy as np
 DEFAULT_IOU_THRESHOLD = 0.80
 DEFAULT_CLASS_CONF_THRESHOLDS: dict[str, float] = {
     "Kemasan Biru_FAIL": 0.70,
-    "Kemasan Bocor_FAIL": 0.70,
+    "Kemasan Bocor_FAIL": 0.28,
     "Kemasan Robek_FAIL": 0.30,
     "Normal_PASS": 0.80,
     "Segel Cacat_FAIL": 0.70,
 }
 DEFAULT_CONTINUATION_CONF_THRESHOLDS: dict[str, float] = {
-    "Kemasan Bocor_FAIL": 0.42,
-    "Kemasan Robek_FAIL": 0.15,
+    "Kemasan Bocor_FAIL": 0.18,
+    "Kemasan Robek_FAIL": 0.10,
     "Segel Cacat_FAIL": 0.65,
 }
 DEFAULT_MASK_THRESHOLDS: dict[str, float] = {

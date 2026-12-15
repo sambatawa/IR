@@ -12,7 +12,7 @@ Perbaikan dibanding training sebelumnya di trainingYOLO.ipynb:
 4. Ekspor otomatis best.pt -> best_ncnn_model siap pakai oleh VISION/main.py.
 
 Cara jalankan:
-    .venv/Scripts/python.exe VISION/train_seg_improved.py
+    .venv/Scripts/python.exe VISION/YoloNCNN/datasetAnotasi/train_seg_improved.py
 """
 
 import argparse
@@ -26,9 +26,10 @@ import yaml
 from ultralytics import YOLO
 
 
-VISION_DIR = Path(__file__).resolve().parent
-YOLO_NCNN_DIR = VISION_DIR / "YoloNCNN"
-DEFAULT_DATASET_DIR = YOLO_NCNN_DIR / "datasetAnotasi" / "InspectionVisionModule.v6i.yolov8"
+ANOTASI_DIR = Path(__file__).resolve().parent
+YOLO_NCNN_DIR = ANOTASI_DIR.parent
+VISION_DIR = YOLO_NCNN_DIR.parent
+DEFAULT_DATASET_DIR = ANOTASI_DIR / "InspectionVisionModule.v6i.yolov8"
 DEFAULT_AUG_DIR = YOLO_NCNN_DIR / "datasetAugV2"
 DEFAULT_PROJECT_DIR = YOLO_NCNN_DIR / "datasetTraining"
 
